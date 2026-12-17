@@ -97,14 +97,69 @@ mode offline, agar data selalu konsisten dengan Neon.
   lulus). Tidak ada tombol Download/Upload/Print di halaman peserta
   (satu-satunya upload adalah foto profil, sesuai kebutuhan biodata).
 - **Pewawancara** — Dashboard statistik; **Peserta Tes** (data peserta +
-  centang soal yang diujikan → tersimpan sebagai *assignment* di Neon);
-  **Daftar Pertanyaan** master (read-only); **Hasil Uji** (nilai per soal
-  0–100, total otomatis, catatan, status Lulus/Tidak Lulus/Menunggu).
-  Tidak ada tombol Download/Upload/Print di halaman pewawancara.
+  centang soal yang diujikan beserta **jadwal wawancara** opsional → tersimpan
+  sebagai *assignment* di Neon); **Daftar Pertanyaan** master (read-only);
+  **Hasil Uji** (nilai per soal 0–100, total otomatis, catatan, status
+  Lulus/Tidak Lulus/Menunggu). Tidak ada tombol Download/Upload/Print di
+  halaman pewawancara.
 - **Superadmin** — Dashboard statistik; CRUD penuh **Pengguna** (semua role,
   proteksi hapus diri sendiri & superadmin terakhir), CRUD **Pertanyaan**,
-  **Data Peserta** (foto profil tampil penuh), **Hasil Wawancara** (detail &
-  hapus), dan **Ekspor Data** (JSON backup + CSV users/questions/results).
+  **Pengaturan Pewawancara** (penugasan per unit formasi), **Distribusi
+  Pelamar** (penempatan individual & massal per unit formasi), **Data
+  Peserta** (foto profil tampil penuh), **Hasil Wawancara** (detail & hapus),
+  dan **Ekspor Data** (JSON backup + CSV users/questions/results).
+
+## Pengaturan Pewawancara & Distribusi Pelamar (per Unit Formasi)
+
+### Manajemen Pewawancara — menu Superadmin "Pengaturan Pewawancara"
+
+- Unit formasi tersimpan di tabel `units` (contoh bawaan: **RSUD Aji Muhammad
+  Idris, RSUD Dayaku Raja, UPTD Puskesmas, PSC 119** — nama unik, sistem
+  menolak duplikasi; Superadmin dapat menambah unit baru).
+- Superadmin menetapkan akun pewawancara ke unit formasi (tabel
+  `examiner_unit_assignments`): satu unit boleh **banyak pewawancara** dan
+  satu pewawancara boleh **banyak unit** (`UNIQUE(examiner_id, unit_id)`
+  mencegah duplikat). Tampilan tabel relasi *Unit Formasi × Pewawancara*.
+- Penugasan dapat **diubah** (ganti unit/pewawancara), **dicabut** (hapus),
+  dan **diaktifkan/dinonaktifkan** (kolom `status`) — semua perubahan langsung
+  berlaku pada akses pewawancara tanpa perlu re-deploy.
+
+### Manajemen Distribusi Pelamar — menu Superadmin "Distribusi Pelamar"
+
+- Seluruh pelamar + unit penempatan + status pelaksanaan wawancara (Belum /
+  Sedang / Sudah diwawancarai) + jadwal + status hasil, dalam satu tabel.
+- Penempatan **individual** (pilih unit per baris) maupun **massal**
+  (centang banyak pelamar → terapkan ke satu unit). Pelamar juga bisa dilepas
+  kembali menjadi "belum ditempatkan".
+- Kartu jumlah pelamar per unit tampil di bagian atas; penempatan tersimpan
+  di tabel `applicant_unit_assignments` (`UNIQUE(applicant_id)` — satu pelamar
+  satu unit; "pindahkan" = perbarui baris yang sama).
+
+### Pembatasan akses pewawancara (di lapisan data, bukan hanya UI)
+
+- Setiap query pelamar milik pewawancara **difilter di dalam SQL** lewat JOIN
+  `examiner_unit_assignments (status='aktif') × applicant_unit_assignments` —
+  pewawancara hanya menerima baris unit penugasan aktifnya.
+- Filter unit pada UI pewawancara juga divalidasi (minta unit di luar
+  penugasan → ditolak), `saveAssignment`/`saveResult` memvalidasi unit pelamar
+  dan memaksa `interviewer_id` = sesi aktif, dan seluruh endpoint manajemen
+  (unit, penugasan pewawancara, distribusi, log) hanya untuk Superadmin.
+- Status pelaksanaan: belum ada penugasan soal = **Belum**; sudah ditugaskan
+  soal namun belum dinilai = **Sedang**; sudah ada hasil = **Sudah**.
+
+### Audit log
+
+Aktivitas penting dicatat di tabel `audit_log` (pengguna, aksi, waktu, data
+yang berubah dalam JSONB): login, pembuatan/cabut/perubahan penugasan
+pewawancara, penempatan/perpindahan pelamar, akses daftar pelamar oleh
+pewawancara, penyimpanan hasil wawancara. 25 entri terbaru tampil pada menu
+Pengaturan Pewawancara (khusus Superadmin).
+
+### Sesi login server-side
+
+Login membuat baris di tabel `sessions`: browser menyimpan **token acak**
+sedangkan database menyimpan **SHA-256 token** (kedaluwarsa 7 hari). Sesi
+tidak dapat dipalsukan dengan mengedit localStorage; logout menghapus sesi.
 
 ### Catatan desain data
 

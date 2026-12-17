@@ -146,6 +146,8 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
   camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2Z"/><circle cx="12" cy="13" r="4"/>',
   db: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>',
+  unit: '<rect x="9" y="3" width="6" height="6" rx="1.5"/><rect x="3" y="15" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M12 9v3"/><path d="M6 15v-1a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/>',
+  distribusi: '<path d="M3 7h13"/><path d="M13 3l4 4-4 4"/><path d="M21 17H8"/><path d="M11 13l-4 4 4 4"/>',
 };
 
 function icon(name, size = 18) {
@@ -214,6 +216,69 @@ const DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS ti_assignments_p ON ${DB_SCHEMA}.assignments(participant_id)`,
   `CREATE INDEX IF NOT EXISTS ti_results_p ON ${DB_SCHEMA}.results(participant_id)`,
   `CREATE INDEX IF NOT EXISTS ti_results_status ON ${DB_SCHEMA}.results(status)`,
+
+  // ---- Unit formasi, penugasan pewawancara, distribusi pelamar & audit log ----
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.units (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+
+  // M:N pewawancara↔unit — satu unit boleh banyak pewawancara, satu
+  // pewawancara boleh banyak unit. UNIQUE(examiner_id, unit_id) mencegah duplikat.
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.examiner_unit_assignments (
+  id TEXT PRIMARY KEY,
+  examiner_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  unit_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.units(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'aktif' CHECK (status IN ('aktif','nonaktif')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (examiner_id, unit_id)
+)`,
+
+  // Satu pelamar satu unit penempatan (UNIQUE applicant_id) — "pindahkan
+  // ke unit lain" = perbarui unit pada baris yang sama.
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.applicant_unit_assignments (
+  id TEXT PRIMARY KEY,
+  applicant_id TEXT NOT NULL UNIQUE REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  unit_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.units(id) ON DELETE CASCADE,
+  assigned_by TEXT REFERENCES ${DB_SCHEMA}.users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.audit_log (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT,
+  actor_name TEXT NOT NULL DEFAULT 'sistem',
+  actor_role TEXT,
+  action TEXT NOT NULL,
+  entity TEXT NOT NULL DEFAULT '',
+  entity_id TEXT,
+  details JSONB NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+
+  // Jadwal wawancara (opsional, kolom baru pada tabel penugasan yang sudah ada)
+  `ALTER TABLE ${DB_SCHEMA}.assignments ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ`,
+
+  // Sesi login server-side: localStorage hanya menyimpan token acak, database
+  // menyimpan SHA-256-nya — sesi tidak dapat dipalsukan dengan mengedit localStorage.
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL
+)`,
+
+  `CREATE INDEX IF NOT EXISTS ti_eua_examiner ON ${DB_SCHEMA}.examiner_unit_assignments(examiner_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_eua_unit ON ${DB_SCHEMA}.examiner_unit_assignments(unit_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_aua_applicant ON ${DB_SCHEMA}.applicant_unit_assignments(applicant_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_aua_unit ON ${DB_SCHEMA}.applicant_unit_assignments(unit_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_audit_time ON ${DB_SCHEMA}.audit_log(created_at DESC)`,
 ];
 
 // Tanggal relatif (ISO) untuk data dummy
@@ -250,6 +315,15 @@ const SEED_QUESTIONS = [
   ['q-10', 'Apa yang Anda ketahui tentang posisi yang Anda lamar saat ini?', 'Teknis'],
 ];
 
+// Unit formasi contoh (dari tabel contoh pengguna). Seed hanya bila tabel
+// units masih kosong; UNIQUE(name) mencegah duplikat unit formasi.
+const SEED_UNITS = [
+  ['un-ami', 'RSUD Aji Muhammad Idris'],
+  ['un-dr', 'RSUD Dayaku Raja'],
+  ['un-pkm', 'UPTD Puskesmas'],
+  ['un-psc', 'PSC 119'],
+];
+
 // INSERT multi-baris generik; kolom jsonb di-JSON.stringify lalu di-cast ::jsonb
 function multiInsert(table, columns, jsonCols, rows) {
   const params = [];
@@ -284,6 +358,7 @@ const mapQuestion = (r) => ({
 const mapAssignment = (r) => ({
   id: r.id, participant_id: r.participant_id, interviewer_id: r.interviewer_id,
   question_ids: Array.isArray(r.question_ids) ? r.question_ids : [],
+  scheduled_at: r.scheduled_at || null,
   created_at: r.created_at, updated_at: r.updated_at,
 });
 const mapResult = (r) => ({
@@ -293,6 +368,46 @@ const mapResult = (r) => ({
   total: (r.total == null || r.total === '') ? null : Number(r.total),
   notes: r.notes || '', status: r.status || 'menunggu',
   created_at: r.created_at, updated_at: r.updated_at,
+});
+const mapUnit = (r) => ({
+  id: r.id, name: r.name, is_active: !!r.is_active,
+  created_at: r.created_at, updated_at: r.updated_at,
+});
+const mapExaminerAssignment = (r) => ({
+  id: r.id, examiner_id: r.examiner_id, unit_id: r.unit_id,
+  status: r.status || 'aktif', created_at: r.created_at, updated_at: r.updated_at,
+  examiner_name: r.examiner_name || null, examiner_username: r.examiner_username || null,
+  examiner_photo: r.examiner_photo || null, unit_name: r.unit_name || null,
+});
+const mapApplicantAssignment = (r) => ({
+  applicant_id: r.applicant_id, applicant_name: r.applicant_name,
+  applicant_username: r.applicant_username, applicant_photo: r.applicant_photo || null,
+  applicant_email: r.applicant_email || '', biodata_completed: !!r.biodata_completed,
+  assignment_row_id: r.assignment_row_id || null,
+  unit_id: r.unit_id || null, unit_name: r.unit_name || null,
+  assigned_by: r.assigned_by || null, assigned_at: r.assigned_at || null,
+  assigned_updated: r.assigned_updated || null,
+  scheduled_at: r.scheduled_at || null,
+  n_soal: (r.n_soal == null ? 0 : Number(r.n_soal)),
+  result_total: (r.result_total == null || r.result_total === '') ? null : Number(r.result_total),
+  result_status: r.result_status || null,
+  w_status: r.w_status || 'belum', // belum | sedang | sudah (pelaksanaan wawancara)
+});
+const mapMyApplicant = (r) => ({
+  id: r.id, name: r.name, username: r.username, photo: r.photo || null,
+  email: r.email || '', phone: r.phone || '', address: r.address || '',
+  education: r.education || '', biodata_completed: !!r.biodata_completed,
+  unit_id: r.unit_id, unit_name: r.unit_name,
+  assignment_id: r.assignment_id || null, scheduled_at: r.scheduled_at || null,
+  n_soal: (r.n_soal == null ? 0 : Number(r.n_soal)),
+  result_total: (r.result_total == null || r.result_total === '') ? null : Number(r.result_total),
+  result_status: r.result_status || null,
+  w_status: r.w_status || 'belum',
+});
+const mapAudit = (r) => ({
+  id: r.id, actor_id: r.actor_id, actor_name: r.actor_name, actor_role: r.actor_role,
+  action: r.action, entity: r.entity, entity_id: r.entity_id,
+  details: r.details || {}, created_at: r.created_at,
 });
 
 const NeonDB = {
@@ -403,10 +518,36 @@ NeonDB.ensureSchemaAndSeed = async function () {
     await this.query(stmt);
   }
 
-  const n = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'users')).rows[0].n;
-  if (n > 0) return;
+  // Unit formasi + contoh penugasan awal (idempoten; seed hanya bila tabel
+  // units kosong — unit yang dihapus superadmin tidak "hidup" kembali).
+  // Diletakkan sebelum pemeriksaan users agar tetap dieksekusi pada database
+  // yang sudah berisi data aplikasi.
+  const nU = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'units')).rows[0].n;
+  if (nU === 0) {
+    const insU = multiInsert('units', ['id', 'name'], [],
+      SEED_UNITS.map(u => ({ id: u[0], name: u[1] })));
+    await this.query(insU.text, insU.params);
 
-  const insUsers = multiInsert('users',
+    const insE = multiInsert('examiner_unit_assignments',
+      ['id', 'examiner_id', 'unit_id', 'status'], [],
+      [
+        { id: 'xu-siti-ami', examiner_id: 'u-siti', unit_id: 'un-ami', status: 'aktif' },
+        { id: 'xu-budi-dr', examiner_id: 'u-budi', unit_id: 'un-dr', status: 'aktif' },
+      ]);
+    await this.query(insE.text, insE.params);
+
+    const insP = multiInsert('applicant_unit_assignments',
+      ['id', 'applicant_id', 'unit_id', 'assigned_by'], [],
+      [
+        { id: 'xa-andi-ami', applicant_id: 'u-andi', unit_id: 'un-ami', assigned_by: 'u-admin' },
+        { id: 'xa-dewi-dr', applicant_id: 'u-dewi', unit_id: 'un-dr', assigned_by: 'u-admin' },
+      ]);
+    await this.query(insP.text, insP.params);
+  }
+
+  const n = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'users')).rows[0].n;
+  if (n === 0) {
+    const insUsers = multiInsert('users',
     ['id', 'username', 'password', 'role', 'name', 'email', 'phone', 'address',
      'education', 'photo', 'biodata_completed', 'created_at'], [],
     SEED_USERS.map(u => ({
@@ -448,13 +589,93 @@ NeonDB.ensureSchemaAndSeed = async function () {
         notes: 'Komunikasi lancar dan percaya diri. Jawaban motivasi sangat baik. Perlu memperdalam pemahaman teknis terkait posisi yang dilamar.',
         status: 'lulus', created_at: daysAgo(0, 20), updated_at: daysAgo(0, 20) },
     ]);
-  await this.query(insR.text, insR.params);
+    await this.query(insR.text, insR.params);
+  }
 };
+
+/* ============================== KONTROL AKSES & AUDIT ============================== */
+// Pembatasan akses diterapkan di lapisan data (API): setiap query pewawancara
+// selalu memfilter lewat JOIN tabel penugasan unit di SQL — bukan sekadar
+// menyembunyikan menu di frontend.
+
+function actor() {
+  return (typeof state !== 'undefined' && state && state.user) ? state.user : null;
+}
+
+function requireActor() {
+  const u = actor();
+  if (!u) throw new Error('Sesi berakhir. Muat ulang halaman dan login kembali.');
+  return u;
+}
+
+function requireSuperadmin() {
+  const u = requireActor();
+  if (u.role !== 'superadmin') {
+    throw new Error('Akses ditolak: operasi ini hanya untuk Superadmin.');
+  }
+  return u;
+}
+
+function requirePewawancara() {
+  const u = requireActor();
+  if (u.role !== 'pewawancara') {
+    throw new Error('Akses ditolak: operasi ini hanya untuk Pewawancara.');
+  }
+  return u;
+}
+
+// Validasi hak akses pewawancara atas satu pelamar: wajib ada penugasan unit
+// BERSTATUS AKTIF pada unit formasi tempat pelamar ditempatkan.
+async function assertExaminerCanAccess(applicantId) {
+  const u = requirePewawancara();
+  const res = await NeonDB.query(
+    'SELECT 1 FROM ' + DB_SCHEMA + '.applicant_unit_assignments aua ' +
+    'WHERE aua.applicant_id = $1 AND aua.unit_id IN ' +
+    '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+    "WHERE examiner_id = $2 AND status = 'aktif') LIMIT 1",
+    [applicantId, u.id]);
+  if (!res.rows.length) {
+    throw new Error('Akses ditolak: pelamar berada di luar unit formasi penugasan Anda.');
+  }
+  return u;
+}
+
+// Catat aktivitas penting ke audit_log (user, aksi, waktu, data berubah).
+// Kegagalan pencatatan tidak menggagalkan operasi utama.
+async function auditLog(action, entity, entityId, details) {
+  try {
+    const u = actor();
+    await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.audit_log ' +
+      '(id, actor_id, actor_name, actor_role, action, entity, entity_id, details) ' +
+      'VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)',
+      [uid(), u ? u.id : null, u ? u.name : 'sistem', u ? u.role : null,
+       action, entity || '', entityId || null, JSON.stringify(details || {})]);
+  } catch (e) { /* diamkan */ }
+}
+
+// SHA-256 (Web Crypto) untuk hash token sesi. Bila crypto.subtle tidak
+// tersedia (mis. dibuka via file://), pakai hash fallback sederhana.
+async function sha256hex(text) {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  return (h1 >>> 0).toString(16) + (h2 >>> 0).toString(16) + text.length.toString(16);
+}
 
 /* ============================== API (query SQL ke Neon) ============================== */
 
 const API = {
-  /* AUTH: verifikasi kredensial (demo: password polos; produksi → hash di server) */
+  /* AUTH: verifikasi kredensial (demo: password polos; produksi → hash di server).
+     Berhasil → buat sesi server-side: token acak disimpan sebagai SHA-256 di
+     tabel sessions (kedaluwarsa 7 hari); token asli hanya di localStorage. */
   async authenticate(username, password) {
     const res = await NeonDB.query(
       'SELECT * FROM ' + DB_SCHEMA + '.users WHERE lower(username) = lower($1) LIMIT 1',
@@ -463,29 +684,111 @@ const API = {
     if (!u || u.password !== password) {
       throw new Error('Username atau password salah.');
     }
+    await NeonDB.query(
+      'DELETE FROM ' + DB_SCHEMA + '.sessions WHERE expires_at < NOW()');
+    const token = uid() + uid() + uid() + uid();
+    const token_hash = await sha256hex(token);
+    await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.sessions (id, user_id, token_hash, expires_at) ' +
+      "VALUES ($1,$2,$3, NOW() + INTERVAL '7 days')",
+      [uid(), u.id, token_hash]);
+    auditLog('login', 'users', u.id, { username: u.username });
+    return { user: u, token: token };
+  },
+
+  /* Identitas dari token sesi (dipakai restoreSession; tidak bisa dipalsukan) */
+  async sessionUser(token) {
+    if (!token) throw new Error('Sesi tidak ditemukan.');
+    const token_hash = await sha256hex(token);
+    const res = await NeonDB.query(
+      'SELECT us.* FROM ' + DB_SCHEMA + '.sessions s ' +
+      'JOIN ' + DB_SCHEMA + '.users us ON us.id = s.user_id ' +
+      'WHERE s.token_hash = $1 AND s.expires_at > NOW() LIMIT 1', [token_hash]);
+    if (!res.rows[0]) throw new Error('Sesi berakhir. Silakan login kembali.');
+    const u = mapUser(res.rows[0]);
+    delete u.password;
     return u;
   },
 
-  /* USERS */
+  /* Cabut sesi (logout) */
+  async revokeSession(token) {
+    if (!token) return;
+    const token_hash = await sha256hex(token);
+    await NeonDB.query(
+      'DELETE FROM ' + DB_SCHEMA + '.sessions WHERE token_hash = $1', [token_hash]);
+  },
+
+  /* USERS — role-aware:
+     superadmin  → semua akun
+     pewawancara → hanya pelamar pada unit formasi penugasan aktifnya (di SQL)
+     peserta     → tidak diizinkan (gunakan getUserName untuk nama) */
   async listUsers() {
-    const res = await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.users ORDER BY created_at DESC');
-    return res.rows.map(mapUser);
+    const u = requireActor();
+    if (u.role === 'superadmin') {
+      const res = await NeonDB.query(
+        'SELECT * FROM ' + DB_SCHEMA + '.users ORDER BY created_at DESC');
+      return res.rows.map(mapUser);
+    }
+    if (u.role === 'pewawancara') {
+      const res = await NeonDB.query(
+        'SELECT us.* FROM ' + DB_SCHEMA + '.users us ' +
+        'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
+        "WHERE us.role = 'peserta' AND aua.unit_id IN " +
+        '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+        "WHERE examiner_id = $1 AND status = 'aktif') " +
+        'ORDER BY us.name', [u.id]);
+      // Pewawancara tidak perlu kolom password pelamar
+      return res.rows.map(r => { const m = mapUser(r); delete m.password; return m; });
+    }
+    throw new Error('Akses ditolak: daftar pengguna hanya untuk Superadmin dan Pewawancara.');
   },
 
   async getUser(id) {
+    const u = requireActor();
+    if (u.role === 'peserta' && id !== u.id) {
+      throw new Error('Akses ditolak: peserta hanya dapat mengakses data dirinya sendiri.');
+    }
+    if (u.role === 'pewawancara' && id !== u.id) {
+      const ok = await NeonDB.query(
+        'SELECT 1 FROM ' + DB_SCHEMA + '.applicant_unit_assignments aua ' +
+        'JOIN ' + DB_SCHEMA + '.users us ON us.id = aua.applicant_id ' +
+        "WHERE aua.applicant_id = $1 AND us.role = 'peserta' AND aua.unit_id IN " +
+        '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+        "WHERE examiner_id = $2 AND status = 'aktif') LIMIT 1",
+        [id, u.id]);
+      if (!ok.rows.length) {
+        throw new Error('Akses ditolak: pelamar di luar unit formasi penugasan Anda.');
+      }
+    }
     const res = await NeonDB.query(
       'SELECT * FROM ' + DB_SCHEMA + '.users WHERE id = $1', [id]);
     return res.rows[0] ? mapUser(res.rows[0]) : null;
   },
 
+  /* Nama saja (aman untuk semua role yang sudah login) — dipakai peserta
+     untuk menampilkan nama pewawancara pada halamannya. */
+  async getUserName(id) {
+    requireActor();
+    const res = await NeonDB.query(
+      'SELECT id, name FROM ' + DB_SCHEMA + '.users WHERE id = $1', [id]);
+    return res.rows[0] || null;
+  },
+
+  /* Satu pelamar dengan validasi akses penuh (getUser memfilter per role:
+     pewawancara hanya pelamar pada unit penugasan aktifnya). */
+  async getApplicant(id) {
+    return this.getUser(id);
+  },
+
   async createUser(p) {
+    requireSuperadmin();
     try {
       const res = await NeonDB.query(
         'INSERT INTO ' + DB_SCHEMA + '.users ' +
         '(id, username, password, role, name, email, photo, biodata_completed, created_at, updated_at) ' +
         'VALUES ($1,$2,$3,$4,$5,$6,NULL,FALSE,NOW(),NOW()) RETURNING *',
         [uid(), p.username.trim(), p.password, p.role, p.name.trim(), p.email || '']);
+      auditLog('user_create', 'users', res.rows[0].id, { username: p.username, role: p.role });
       return mapUser(res.rows[0]);
     } catch (err) {
       if (err && err.code === '23505') throw new Error('Username sudah digunakan.');
@@ -494,6 +797,16 @@ const API = {
   },
 
   async updateUser(id, patch) {
+    const u = requireActor();
+    if (u.role !== 'superadmin') {
+      // Pengguna biasa hanya boleh memperbarui biodata dirinya sendiri,
+      // dan hanya pada kolom biodata (role/username/password terkunci).
+      if (id !== u.id) {
+        throw new Error('Akses ditolak: hanya Superadmin yang dapat mengubah akun lain.');
+      }
+      const ALLOWED = ['name', 'email', 'phone', 'address', 'education', 'photo', 'biodata_completed'];
+      patch = Object.fromEntries(Object.entries(patch).filter(([k]) => ALLOWED.includes(k)));
+    }
     const COLS = {
       name: 'name', username: 'username', email: 'email', phone: 'phone',
       address: 'address', education: 'education', photo: 'photo',
@@ -529,6 +842,7 @@ const API = {
 
   /* Penugasan & hasil peserta ikut terhapus (ON DELETE CASCADE) */
   async deleteUser(id) {
+    requireSuperadmin();
     await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.users WHERE id = $1', [id]);
   },
 
@@ -540,6 +854,7 @@ const API = {
   },
 
   async createQuestion(p) {
+    requireSuperadmin();
     const res = await NeonDB.query(
       'INSERT INTO ' + DB_SCHEMA + '.questions (id, text, category, created_at) ' +
       'VALUES ($1,$2,$3,NOW()) RETURNING *',
@@ -548,6 +863,7 @@ const API = {
   },
 
   async updateQuestion(id, patch) {
+    requireSuperadmin();
     const res = await NeonDB.query(
       'UPDATE ' + DB_SCHEMA + '.questions SET text = $1, category = $2 WHERE id = $3 RETURNING *',
       [patch.text, patch.category || 'Umum', id]);
@@ -557,6 +873,7 @@ const API = {
 
   /* Hapus pertanyaan + bersihkan referensinya di penugasan & hasil */
   async deleteQuestion(id) {
+    requireSuperadmin();
     await NeonDB.query(
       'UPDATE ' + DB_SCHEMA + '.assignments ' +
       "SET question_ids = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) " +
@@ -577,31 +894,83 @@ const API = {
     await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [id]);
   },
 
-  /* ASSIGNMENTS (satu baris per peserta → upsert) */
+  /* ASSIGNMENTS — role-aware (pembatasan di SQL):
+     superadmin  → semua penugasan
+     pewawancara → hanya penugasan pelamar pada unit penugasan aktifnya
+     peserta     → hanya penugasannya sendiri */
   async listAssignments() {
-    const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.assignments');
+    const u = requireActor();
+    if (u.role === 'superadmin') {
+      const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.assignments');
+      return res.rows.map(mapAssignment);
+    }
+    if (u.role === 'pewawancara') {
+      const res = await NeonDB.query(
+        'SELECT a.* FROM ' + DB_SCHEMA + '.assignments a ' +
+        'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = a.participant_id ' +
+        'WHERE aua.unit_id IN (SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+        "WHERE examiner_id = $1 AND status = 'aktif')", [u.id]);
+      return res.rows.map(mapAssignment);
+    }
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.assignments WHERE participant_id = $1', [u.id]);
     return res.rows.map(mapAssignment);
   },
 
-  async saveAssignment({ participant_id, interviewer_id, question_ids }) {
+  async saveAssignment({ participant_id, interviewer_id, question_ids, scheduled_at }) {
+    const u = requireActor();
+    if (u.role === 'pewawancara') {
+      // Validasi hak akses di lapisan data + paksa pewawancara = sesi aktif
+      // (tidak bisa menyimpan atas nama pewawancara lain).
+      await assertExaminerCanAccess(participant_id);
+      interviewer_id = u.id;
+    } else if (u.role !== 'superadmin') {
+      throw new Error('Akses ditolak: hanya pewawancara/superadmin yang menetapkan soal.');
+    }
     const res = await NeonDB.query(
       'INSERT INTO ' + DB_SCHEMA + '.assignments ' +
-      '(id, participant_id, interviewer_id, question_ids, created_at, updated_at) ' +
-      'VALUES ($1,$2,$3,$4::jsonb,NOW(),NOW()) ' +
+      '(id, participant_id, interviewer_id, question_ids, scheduled_at, created_at, updated_at) ' +
+      'VALUES ($1,$2,$3,$4::jsonb,$5,NOW(),NOW()) ' +
       'ON CONFLICT (participant_id) DO UPDATE SET ' +
       'interviewer_id = EXCLUDED.interviewer_id, question_ids = EXCLUDED.question_ids, ' +
-      'updated_at = NOW() RETURNING *',
-      [uid(), participant_id, interviewer_id, JSON.stringify(question_ids)]);
-    return mapAssignment(res.rows[0]);
+      'scheduled_at = EXCLUDED.scheduled_at, updated_at = NOW() RETURNING *',
+      [uid(), participant_id, interviewer_id, JSON.stringify(question_ids), scheduled_at || null]);
+    const row = mapAssignment(res.rows[0]);
+    auditLog('assignment_save', 'assignments', row.id,
+      { participant_id, interviewer_id: row.interviewer_id,
+        jumlah_soal: (question_ids || []).length, scheduled_at: row.scheduled_at });
+    return row;
   },
 
-  /* RESULTS (satu baris per peserta → upsert) */
+  /* RESULTS — role-aware (pembatasan di SQL) */
   async listResults() {
-    const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.results');
+    const u = requireActor();
+    if (u.role === 'superadmin') {
+      const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.results');
+      return res.rows.map(mapResult);
+    }
+    if (u.role === 'pewawancara') {
+      const res = await NeonDB.query(
+        'SELECT r.* FROM ' + DB_SCHEMA + '.results r ' +
+        'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = r.participant_id ' +
+        'WHERE aua.unit_id IN (SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+        "WHERE examiner_id = $1 AND status = 'aktif')", [u.id]);
+      return res.rows.map(mapResult);
+    }
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.results WHERE participant_id = $1', [u.id]);
     return res.rows.map(mapResult);
   },
 
   async saveResult({ participant_id, interviewer_id, assignment_id, scores, total, notes, status }) {
+    const u = requireActor();
+    if (u.role === 'pewawancara') {
+      // Pewawancara hanya boleh menilai pelamar pada unit penugasan aktifnya
+      await assertExaminerCanAccess(participant_id);
+      interviewer_id = u.id;
+    } else if (u.role !== 'superadmin') {
+      throw new Error('Akses ditolak: hanya pewawancara/superadmin yang menilai.');
+    }
     const res = await NeonDB.query(
       'INSERT INTO ' + DB_SCHEMA + '.results ' +
       '(id, assignment_id, participant_id, interviewer_id, scores, total, notes, status, created_at, updated_at) ' +
@@ -612,11 +981,214 @@ const API = {
       'status = EXCLUDED.status, updated_at = NOW() RETURNING *',
       [uid(), assignment_id || null, participant_id, interviewer_id,
        JSON.stringify(scores || {}), total, notes || '', status]);
-    return mapResult(res.rows[0]);
+    const row = mapResult(res.rows[0]);
+    auditLog('result_save', 'results', row.id,
+      { participant_id, interviewer_id: row.interviewer_id, total: row.total, status: row.status });
+    return row;
   },
 
   async deleteResult(id) {
+    requireSuperadmin();
     await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.results WHERE id = $1', [id]);
+  },
+
+  /* ====================== UNIT FORMASI ====================== */
+
+  async listUnits() {
+    requireActor();
+    const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.units ORDER BY name');
+    return res.rows.map(mapUnit);
+  },
+
+  async createUnit(name) {
+    requireSuperadmin();
+    const clean = String(name || '').trim();
+    if (clean.length < 3) throw new Error('Nama unit formasi minimal 3 karakter.');
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.units (id, name) VALUES ($1,$2) ' +
+      'ON CONFLICT (name) DO NOTHING RETURNING *', [uid(), clean]);
+    if (!res.rows.length) throw new Error('Unit formasi "' + clean + '" sudah terdaftar (tidak diduplikasi).');
+    auditLog('unit_create', 'units', res.rows[0].id, { name: clean });
+    return mapUnit(res.rows[0]);
+  },
+
+  /* ====================== PENUGASAN PEWAWANCARA (Superadmin) ====================== */
+
+  async listExaminerAssignments() {
+    requireSuperadmin();
+    const res = await NeonDB.query(
+      'SELECT eua.*, us.name AS examiner_name, us.username AS examiner_username, ' +
+      'us.photo AS examiner_photo, un.name AS unit_name ' +
+      'FROM ' + DB_SCHEMA + '.examiner_unit_assignments eua ' +
+      'JOIN ' + DB_SCHEMA + '.users us ON us.id = eua.examiner_id ' +
+      'JOIN ' + DB_SCHEMA + '.units un ON un.id = eua.unit_id ' +
+      'ORDER BY un.name, us.name');
+    return res.rows.map(mapExaminerAssignment);
+  },
+
+  async saveExaminerAssignment({ examiner_id, unit_id, status }) {
+    requireSuperadmin();
+    const ex = await NeonDB.query(
+      'SELECT role FROM ' + DB_SCHEMA + '.users WHERE id = $1', [examiner_id]);
+    if (!ex.rows.length || ex.rows[0].role !== 'pewawancara') {
+      throw new Error('Akun pewawancara tidak ditemukan / bukan pewawancara.');
+    }
+    const un = await NeonDB.query(
+      'SELECT id FROM ' + DB_SCHEMA + '.units WHERE id = $1', [unit_id]);
+    if (!un.rows.length) throw new Error('Unit formasi tidak ditemukan.');
+    const st = status === 'nonaktif' ? 'nonaktif' : 'aktif';
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.examiner_unit_assignments (id, examiner_id, unit_id, status) ' +
+      'VALUES ($1,$2,$3,$4) ' +
+      'ON CONFLICT (examiner_id, unit_id) DO UPDATE SET status = EXCLUDED.status, updated_at = NOW() ' +
+      'RETURNING *', [uid(), examiner_id, unit_id, st]);
+    const row = mapExaminerAssignment(res.rows[0]);
+    auditLog('examiner_assign', 'examiner_unit_assignments', row.id,
+      { examiner_id, unit_id, status: st });
+    return row;
+  },
+
+  async setExaminerAssignmentStatus(id, status) {
+    requireSuperadmin();
+    const st = status === 'nonaktif' ? 'nonaktif' : 'aktif';
+    const res = await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.examiner_unit_assignments SET status = $2, updated_at = NOW() ' +
+      'WHERE id = $1 RETURNING *', [id, st]);
+    if (!res.rows.length) throw new Error('Penugasan tidak ditemukan.');
+    const row = mapExaminerAssignment(res.rows[0]);
+    auditLog('examiner_status', 'examiner_unit_assignments', id,
+      { examiner_id: row.examiner_id, unit_id: row.unit_id, status: st });
+    return row;
+  },
+
+  async deleteExaminerAssignment(id) {
+    requireSuperadmin();
+    const res = await NeonDB.query(
+      'DELETE FROM ' + DB_SCHEMA + '.examiner_unit_assignments WHERE id = $1 RETURNING *', [id]);
+    if (!res.rows.length) throw new Error('Penugasan tidak ditemukan.');
+    const row = mapExaminerAssignment(res.rows[0]);
+    auditLog('examiner_revoke', 'examiner_unit_assignments', id,
+      { examiner_id: row.examiner_id, unit_id: row.unit_id });
+    return row;
+  },
+
+  /* ====================== DISTRIBUSI PELAMAR (Superadmin) ====================== */
+
+  /* Seluruh pelamar + unit penempatannya + status pelaksanaan wawancara */
+  async listApplicantAssignments() {
+    requireSuperadmin();
+    const res = await NeonDB.query(
+      'SELECT us.id AS applicant_id, us.name AS applicant_name, us.username AS applicant_username, ' +
+      'us.photo AS applicant_photo, us.email AS applicant_email, us.biodata_completed, ' +
+      'aua.id AS assignment_row_id, aua.unit_id, aua.assigned_by, ' +
+      'aua.created_at AS assigned_at, aua.updated_at AS assigned_updated, ' +
+      'un.name AS unit_name, ' +
+      'a.id AS a_id, a.scheduled_at, COALESCE(jsonb_array_length(a.question_ids), 0) AS n_soal, ' +
+      'r.total AS result_total, r.status AS result_status, ' +
+      "CASE WHEN r.id IS NOT NULL THEN 'sudah' WHEN a.id IS NOT NULL THEN 'sedang' ELSE 'belum' END AS w_status " +
+      'FROM ' + DB_SCHEMA + '.users us ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.results r ON r.participant_id = us.id ' +
+      "WHERE us.role = 'peserta' ORDER BY us.name");
+    return res.rows.map(mapApplicantAssignment);
+  },
+
+  /* Penempatan individual maupun massal (satu query, upsert per pelamar) */
+  async assignApplicants(applicantIds, unitId) {
+    const me = requireSuperadmin();
+    const ids = (applicantIds || []).filter(Boolean);
+    if (!ids.length) throw new Error('Pilih minimal satu pelamar.');
+    const un = await NeonDB.query(
+      'SELECT id, name FROM ' + DB_SCHEMA + '.units WHERE id = $1', [unitId]);
+    if (!un.rows.length) throw new Error('Unit formasi tidak ditemukan.');
+    const chk = await NeonDB.query(
+      "SELECT count(*)::int AS n FROM " + DB_SCHEMA + ".users " +
+      "WHERE role = 'peserta' AND id = ANY($1::text[])", [ids]);
+    if (chk.rows[0].n !== ids.length) {
+      throw new Error('Ada pelamar yang tidak valid / bukan akun peserta.');
+    }
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.applicant_unit_assignments ' +
+      '(id, applicant_id, unit_id, assigned_by) ' +
+      'SELECT gen_random_uuid()::text, t.aid, $2, $3 FROM unnest($1::text[]) AS t(aid) ' +
+      'ON CONFLICT (applicant_id) DO UPDATE SET unit_id = EXCLUDED.unit_id, ' +
+      'assigned_by = EXCLUDED.assigned_by, updated_at = NOW() ' +
+      'RETURNING applicant_id, unit_id', [ids, unitId, me.id]);
+    auditLog('applicant_move', 'applicant_unit_assignments', null,
+      { jumlah: res.rows.length, unit_id: unitId, unit_name: un.rows[0].name, applicant_ids: ids });
+    return { count: res.rows.length, unit: mapUnit(un.rows[0]) };
+  },
+
+  async removeApplicantAssignment(applicantId) {
+    requireSuperadmin();
+    const res = await NeonDB.query(
+      'DELETE FROM ' + DB_SCHEMA + '.applicant_unit_assignments WHERE applicant_id = $1 ' +
+      'RETURNING id, unit_id', [applicantId]);
+    auditLog('applicant_unassign', 'applicant_unit_assignments', null,
+      { applicant_id: applicantId, unit_sebelumnya: res.rows[0] ? res.rows[0].unit_id : null });
+    return true;
+  },
+
+  /* ====================== AKSES PEWAWANCARA (pembatasan di SQL) ====================== */
+
+  /* Unit formasi dengan penugasan AKTIF milik pewawancara yang sedang login */
+  async listMyUnits() {
+    const u = requireActor();
+    if (u.role === 'superadmin') return this.listUnits();
+    if (u.role !== 'pewawancara') throw new Error('Akses ditolak.');
+    const res = await NeonDB.query(
+      'SELECT un.id, un.name FROM ' + DB_SCHEMA + '.units un ' +
+      'JOIN ' + DB_SCHEMA + '.examiner_unit_assignments eua ON eua.unit_id = un.id ' +
+      "WHERE eua.examiner_id = $1 AND eua.status = 'aktif' AND un.is_active " +
+      'ORDER BY un.name', [u.id]);
+    return res.rows.map(r => ({ id: r.id, name: r.name }));
+  },
+
+  /* Pelamar yang BERHAK diakses pewawancara yang sedang login — filter unit
+     (jika diberikan) juga divalidasi agar tidak bisa menarik unit lain. */
+  async listMyApplicants(unitFilter) {
+    const u = requirePewawancara();
+    const params = [u.id];
+    let filterSql = '';
+    if (unitFilter) {
+      const ok = await NeonDB.query(
+        "SELECT 1 FROM " + DB_SCHEMA + ".examiner_unit_assignments " +
+        "WHERE examiner_id = $1 AND unit_id = $2 AND status = 'aktif' LIMIT 1",
+        [u.id, unitFilter]);
+      if (!ok.rows.length) throw new Error('Akses ditolak: unit tersebut bukan penugasan Anda.');
+      params.push(unitFilter);
+      filterSql = ' AND aua.unit_id = $2';
+    }
+    const res = await NeonDB.query(
+      'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.address, us.education, ' +
+      'us.biodata_completed, aua.unit_id, un.name AS unit_name, ' +
+      'a.id AS assignment_id, a.scheduled_at, COALESCE(jsonb_array_length(a.question_ids), 0) AS n_soal, ' +
+      'r.total AS result_total, r.status AS result_status, ' +
+      "CASE WHEN r.id IS NOT NULL THEN 'sudah' WHEN a.id IS NOT NULL THEN 'sedang' ELSE 'belum' END AS w_status " +
+      'FROM ' + DB_SCHEMA + '.users us ' +
+      'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
+      'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.results r ON r.participant_id = us.id ' +
+      "WHERE us.role = 'peserta' AND aua.unit_id IN " +
+      '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+      "WHERE examiner_id = $1 AND status = 'aktif')" + filterSql +
+      ' ORDER BY un.name, us.name', params);
+    const rows = res.rows.map(mapMyApplicant);
+    auditLog('examiner_view_applicants', 'applicant_unit_assignments', null,
+      { jumlah: rows.length, unit_filter: unitFilter || 'semua' });
+    return rows;
+  },
+
+  /* Log aktivitas terbaru (Superadmin) */
+  async listAuditLog(limit) {
+    requireSuperadmin();
+    const n = Math.max(1, Math.min(Number(limit) || 30, 100));
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.audit_log ORDER BY created_at DESC LIMIT $1', [n]);
+    return res.rows.map(mapAudit);
   },
 };
 
@@ -635,23 +1207,34 @@ function getSession() {
   }
 }
 
-function setSession(user) {
+function setSession(user, token) {
+  // Token acak dari sesi server-side (tabel sessions) — bukan data yang bisa
+  // dipalsukan; localStorage hanya menyimpan token, bukan identitas.
   localStorage.setItem(SESSION_KEY, JSON.stringify({
     user_id: user.id,
     role: user.role,
+    token: token,
     login_at: nowISO(),
   }));
 }
 
 function clearSession() {
+  const s = getSession();
+  if (s && s.token) {
+    API.revokeSession(s.token).catch(() => { /* best-effort */ });
+  }
   localStorage.removeItem(SESSION_KEY);
 }
 
 async function restoreSession() {
   const s = getSession();
-  if (!s) return null;
-  const user = await API.getUser(s.user_id);
-  return user || null; // akun mungkin sudah dihapus superadmin
+  if (!s || !s.token) return null;
+  try {
+    // Validasi token ke database (sesi server-side)
+    return await API.sessionUser(s.token);
+  } catch (e) {
+    return null; // token tidak valid / kedaluwarsa → login ulang
+  }
 }
 
 /* ============================== KOMPONEN BERSAMA ============================== */
@@ -712,12 +1295,14 @@ const NAV = {
     { id: 'penilaian', label: 'Hasil Uji',         icon: 'clipboard', title: 'Hasil Uji' },
   ],
   superadmin: [
-    { id: 'dashboard',    label: 'Dashboard',         icon: 'dashboard', title: 'Dashboard Superadmin' },
-    { id: 'users',        label: 'Kelola Pengguna',   icon: 'users',     title: 'Kelola Pengguna' },
-    { id: 'questions',    label: 'Kelola Pertanyaan', icon: 'list',      title: 'Kelola Pertanyaan' },
-    { id: 'participants', label: 'Data Peserta',      icon: 'user',      title: 'Data Peserta' },
-    { id: 'results',      label: 'Hasil Wawancara',   icon: 'clipboard', title: 'Hasil Wawancara' },
-    { id: 'export',       label: 'Ekspor Data',       icon: 'download',  title: 'Ekspor Data' },
+    { id: 'dashboard',    label: 'Dashboard',              icon: 'dashboard',  title: 'Dashboard Superadmin' },
+    { id: 'users',        label: 'Kelola Pengguna',        icon: 'users',      title: 'Kelola Pengguna' },
+    { id: 'questions',    label: 'Kelola Pertanyaan',      icon: 'list',       title: 'Kelola Pertanyaan' },
+    { id: 'examiners',    label: 'Pengaturan Pewawancara', icon: 'unit',       title: 'Pengaturan Pewawancara & Unit Formasi' },
+    { id: 'distribusi',   label: 'Distribusi Pelamar',     icon: 'distribusi', title: 'Distribusi Pelamar per Unit Formasi' },
+    { id: 'participants', label: 'Data Peserta',           icon: 'user',       title: 'Data Peserta' },
+    { id: 'results',      label: 'Hasil Wawancara',        icon: 'clipboard',  title: 'Hasil Wawancara' },
+    { id: 'export',       label: 'Ekspor Data',            icon: 'download',   title: 'Ekspor Data' },
   ],
 };
 
@@ -805,6 +1390,8 @@ async function renderView() {
     if (v === 'dashboard')    return adminDashboard(c, item.title);
     if (v === 'users')        return adminUsers(c, item.title);
     if (v === 'questions')    return adminQuestions(c, item.title);
+    if (v === 'examiners')    return adminExaminers(c, item.title);
+    if (v === 'distribusi')   return adminDistribusi(c, item.title);
     if (v === 'participants') return adminPeserta(c, item.title);
     if (v === 'results')      return adminResults(c, item.title);
     if (v === 'export')       return adminExport(c, item.title);
@@ -879,9 +1466,9 @@ function bindLoginForm() {
     if (password.length < 6)    return showLoginError('Password minimal 6 karakter.');
 
     try {
-      const user = await API.authenticate(username, password);
-      setSession(user);
-      enterApp(user);
+      const auth = await API.authenticate(username, password);
+      setSession(auth.user, auth.token);
+      enterApp(auth.user);
     } catch (err) {
       showLoginError(err.message || 'Gagal masuk. Coba lagi.');
     }
@@ -1065,8 +1652,8 @@ async function onBioSubmit(e) {
 
 async function pesertaQuestions(c, title) {
   const me = state.user;
-  const [assignments, questions, users] = await Promise.all([
-    API.listAssignments(), API.listQuestions(), API.listUsers(),
+  const [assignments, questions] = await Promise.all([
+    API.listAssignments(), API.listQuestions(),
   ]);
   const myAsg = assignments.find(a => a.participant_id === me.id);
   const assigned = myAsg
@@ -1079,7 +1666,7 @@ async function pesertaQuestions(c, title) {
     return;
   }
 
-  const interviewer = users.find(u => u.id === myAsg.interviewer_id);
+  const interviewer = myAsg ? await API.getUserName(myAsg.interviewer_id) : null;
   c.innerHTML = pageHead(title) +
     '<div class="card">' +
       '<div class="card-row"><h2 class="card-title">Daftar Pertanyaan Wawancara</h2>' +
@@ -1097,8 +1684,8 @@ async function pesertaQuestions(c, title) {
 
 async function pesertaHasil(c, title) {
   const me = state.user;
-  const [assignments, results, questions, users] = await Promise.all([
-    API.listAssignments(), API.listResults(), API.listQuestions(), API.listUsers(),
+  const [assignments, results, questions] = await Promise.all([
+    API.listAssignments(), API.listResults(), API.listQuestions(),
   ]);
   const myAsg = assignments.find(a => a.participant_id === me.id);
   const res = results.find(r => r.participant_id === me.id);
@@ -1109,7 +1696,7 @@ async function pesertaHasil(c, title) {
     return;
   }
 
-  const interviewer = users.find(u => u.id === res.interviewer_id);
+  const interviewer = res ? await API.getUserName(res.interviewer_id) : null;
   const ids = (myAsg && myAsg.question_ids.length) ? myAsg.question_ids : Object.keys(res.scores || {});
   const rows = ids.map((qid, i) => {
     const q = questions.find(x => x.id === qid);
@@ -1150,90 +1737,209 @@ async function pesertaHasil(c, title) {
 
 /* ============================== VIEW PEWAWANCARA ============================== */
 
-async function pcDashboard(c, title) {
-  const [users, assignments, results] = await Promise.all([
-    API.listUsers(), API.listAssignments(), API.listResults(),
-  ]);
-  const peserta = users.filter(u => u.role === 'peserta');
-  const assigned = assignments.filter(a => a.question_ids.length);
-  const scored = results.filter(r => r.status !== 'menunggu');
-  const avgAll = avgOf(results.map(r => r.total).filter(v => v != null));
+/* Badge status pelaksanaan wawancara: belum | sedang | sudah */
+function wStatusBadge(ws) {
+  const map = {
+    belum: ['badge-gray', 'Belum Diwawancarai'],
+    sedang: ['badge-orange', 'Sedang Diwawancarai'],
+    sudah: ['badge-green', 'Sudah Diwawancarai'],
+  };
+  const m = map[ws] || map.belum;
+  return '<span class="badge ' + m[0] + '">' + m[1] + '</span>';
+}
 
-  const rows = peserta.map(p => {
-    const asg = assignments.find(a => a.participant_id === p.id);
-    const res = results.find(r => r.participant_id === p.id);
-    return '<tr>' +
+/* ISO → nilai untuk <input type="datetime-local"> (zona waktu lokal) */
+function fmtLocalDT(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+    'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+async function pcDashboard(c, title) {
+  const me = state.user;
+  const [units, applicants] = await Promise.all([
+    API.listMyUnits(), API.listMyApplicants(),
+  ]);
+  const belum = applicants.filter(a => a.w_status === 'belum').length;
+  const sedang = applicants.filter(a => a.w_status === 'sedang').length;
+  const sudah = applicants.filter(a => a.w_status === 'sudah').length;
+  const lulus = applicants.filter(a => a.result_status === 'lulus').length;
+  const tidak = applicants.filter(a => a.result_status === 'tidak_lulus').length;
+  const menunggu = applicants.filter(a =>
+    a.w_status !== 'belum' && (a.result_status == null || a.result_status === 'menunggu')).length;
+  const avgAll = avgOf(applicants.map(a => a.result_total).filter(v => v != null));
+
+  const rows = applicants.map(p =>
+    '<tr>' +
       '<td><div class="cell-user">' + avatarHTML(p, 36) + '<div><div class="cu-name">' + esc(p.name) + '</div>' +
       '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
-      '<td>' + (asg && asg.question_ids.length ? asg.question_ids.length + ' soal' : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (res ? statusBadge(res.status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
-      '<td class="td-num">' + (res && res.total != null ? res.total : '—') + '</td>' +
-    '</tr>';
-  }).join('');
+      '<td><span class="chip">' + esc(p.unit_name) + '</span></td>' +
+      '<td>' + wStatusBadge(p.w_status) + '</td>' +
+      '<td>' + (p.result_status ? statusBadge(p.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
+      '<td class="td-num">' + (p.result_total != null ? p.result_total : '—') + '</td>' +
+    '</tr>').join('');
 
   c.innerHTML = pageHead(title) +
-    '<div class="grid-stats">' +
-      statCard('users', 'si-blue', peserta.length, 'Total Peserta') +
-      statCard('list', 'si-navy', assigned.length, 'Peserta Ditugaskan') +
-      statCard('clipboard', 'si-orange', scored.length, 'Hasil Dinilai') +
-      statCard('chart', 'si-green', avgAll != null ? avgAll : '-', 'Rata-rata Nilai') +
+    '<div class="card"><div class="card-row"><h2 class="card-title">' + esc(me.name) + '</h2>' +
+      '<div class="unit-tags">' +
+      (units.length
+        ? units.map(u => '<span class="badge badge-navy">' + icon('unit', 13) + ' ' + esc(u.name) + '</span>').join('')
+        : '<span class="badge badge-orange">Belum ada penugasan unit aktif</span>') +
+      '</div></div>' +
+      '<p class="muted small">Unit formasi di atas ditetapkan oleh Superadmin. Anda hanya dapat mengakses pelamar ' +
+      'pada unit tersebut; perubahan penugasan oleh Superadmin langsung berlaku.</p>' +
     '</div>' +
-    '<div class="card"><h2 class="card-title">Ringkasan Penugasan & Penilaian</h2>' +
+    '<div class="grid-stats">' +
+      statCard('users', 'si-blue', applicants.length, 'Total Pelamar Akses') +
+      statCard('clock', 'si-navy', belum, 'Belum Diwawancarai') +
+      statCard('clipboard', 'si-orange', sedang, 'Sedang Diwawancarai') +
+      statCard('check', 'si-green', sudah, 'Sudah Diwawancarai') +
+    '</div>' +
+    '<div class="grid-stats">' +
+      statCard('check', 'si-green', lulus, 'Hasil: Lulus') +
+      statCard('clock', 'si-orange', menunggu, 'Hasil: Menunggu Penilaian') +
+      statCard('x', 'si-red', tidak, 'Hasil: Tidak Lulus') +
+      statCard('chart', 'si-navy', avgAll != null ? avgAll : '-', 'Rata-rata Nilai') +
+    '</div>' +
+    '<div class="card"><h2 class="card-title">Ringkasan Pelamar Unit Anda</h2>' +
       '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Peserta</th><th>Pertanyaan</th><th>Status Penilaian</th><th class="th-num">Nilai</th></tr></thead>' +
-      '<tbody>' + (rows || '<tr><td colspan="4" class="muted">Belum ada peserta.</td></tr>') + '</tbody>' +
+      '<thead><tr><th>Pelamar</th><th>Unit Formasi</th><th>Pelaksanaan</th><th>Status Hasil</th><th class="th-num">Nilai</th></tr></thead>' +
+      '<tbody>' + (rows || '<tr><td colspan="5" class="muted">Belum ada pelamar pada unit Anda.</td></tr>') + '</tbody>' +
       '</table></div></div>';
 }
 
 async function pcPeserta(c, title) {
-  const [users, assignments, results] = await Promise.all([
-    API.listUsers(), API.listAssignments(), API.listResults(),
+  const [units, applicants] = await Promise.all([
+    API.listMyUnits(), API.listMyApplicants(),
   ]);
-  const peserta = users.filter(u => u.role === 'peserta');
 
-  if (!peserta.length) {
-    c.innerHTML = pageHead(title) + emptyState('users', 'Belum ada peserta',
-      'Akun peserta dibuat oleh Superadmin pada menu "Kelola Pengguna".');
+  if (!units.length) {
+    c.innerHTML = pageHead(title) + emptyState('unit', 'Belum ada penugasan unit',
+      'Anda belum ditugaskan pada unit formasi mana pun. Hubungi Superadmin agar penugasan ditetapkan melalui menu "Pengaturan Pewawancara".');
     return;
   }
 
-  const rows = peserta.map(p => {
-    const asg = assignments.find(a => a.participant_id === p.id);
-    const res = results.find(r => r.participant_id === p.id);
-    return '<tr>' +
+  const unitFilter = ($('#pc-unit-filter') ? $('#pc-unit-filter').value : 'all');
+  const filtered = applicants.filter(a => unitFilter === 'all' || a.unit_id === unitFilter);
+
+  const rows = filtered.map(p =>
+    '<tr>' +
       '<td><div class="cell-user">' + avatarHTML(p, 36) + '<div><div class="cu-name">' + esc(p.name) + '</div>' +
       '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
       '<td>' + (p.biodata_completed
         ? '<span class="badge badge-green">Lengkap</span>'
         : '<span class="badge badge-orange">Belum</span>') + '</td>' +
-      '<td>' + (asg && asg.question_ids.length ? asg.question_ids.length + ' soal' : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (res ? statusBadge(res.status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
-      '<td class="td-num">' + (res && res.total != null ? res.total : '—') + '</td>' +
-      '<td><button type="button" class="btn btn-outline btn-sm" data-manage="' + p.id + '">' +
-        icon('edit', 14) + ' Kelola Soal</button></td>' +
-    '</tr>';
-  }).join('');
+      '<td><span class="chip">' + esc(p.unit_name) + '</span></td>' +
+      '<td>' + wStatusBadge(p.w_status) + '</td>' +
+      '<td>' + (p.n_soal ? p.n_soal + ' soal' : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + (p.scheduled_at ? fmtDate(p.scheduled_at) : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + (p.result_status ? statusBadge(p.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
+      '<td class="td-num">' + (p.result_total != null ? p.result_total : '—') + '</td>' +
+      '<td><div class="td-actions">' +
+        '<button type="button" class="btn btn-outline btn-sm" data-detail="' + p.id + '">' + icon('eye', 14) + ' Detail</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" data-manage="' + p.id + '">' + icon('edit', 14) + ' Kelola Soal</button>' +
+      '</div></td>' +
+    '</tr>').join('');
 
   c.innerHTML = pageHead(title) +
     '<div class="card">' +
-      '<h2 class="card-title">Data Peserta Tes</h2>' +
-      '<p class="muted small">Klik <b>Kelola Soal</b> untuk memilih (mencentang) daftar pertanyaan yang diujikan ke peserta. ' +
-      'Pertanyaan yang dicentang langsung tampil pada dashboard peserta.</p>' +
-      '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Peserta</th><th>Biodata</th><th>Pertanyaan</th><th>Status Hasil</th><th class="th-num">Nilai</th><th style="width:150px">Aksi</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody>' +
-      '</table></div>' +
+      '<h2 class="card-title">Daftar Pelamar Unit Formasi</h2>' +
+      '<p class="muted small">Hanya pelamar pada unit formasi dengan penugasan aktif dari Superadmin yang tampil di sini. ' +
+      'Klik <b>Kelola Soal</b> untuk memilih daftar pertanyaan yang diujikan beserta jadwal; klik <b>Detail</b> untuk melihat biodata dan hasil.</p>' +
+      (units.length > 1
+        ? '<div class="toolbar">' +
+          '<select id="pc-unit-filter" class="input select-filter">' +
+          '<option value="all">Semua Unit (' + units.length + ' unit)</option>' +
+          units.map(u => '<option value="' + u.id + '"' + (unitFilter === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('') +
+          '</select>' +
+          '<span class="badge badge-navy">' + filtered.length + ' pelamar</span>' +
+          '</div>'
+        : '') +
+      (filtered.length
+        ? '<div class="table-wrap"><table class="table">' +
+          '<thead><tr><th>Pelamar</th><th>Biodata</th><th>Unit Formasi</th><th>Pelaksanaan</th><th>Soal</th><th>Jadwal</th><th>Status Hasil</th><th class="th-num">Nilai</th><th style="width:230px">Aksi</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table></div>'
+        : emptyState('users', 'Tidak ada pelamar pada filter ini',
+          'Belum ada pelamar yang ditempatkan Superadmin pada unit terpilih.')) +
     '</div>';
 
+  if (units.length > 1) {
+    $('#pc-unit-filter').addEventListener('change', () => renderView());
+  }
+  $$('button[data-detail]', c).forEach(btn =>
+    btn.addEventListener('click', () => openApplicantDetail(btn.dataset.detail)));
   $$('button[data-manage]', c).forEach(btn =>
     btn.addEventListener('click', () => openAssignmentModal(btn.dataset.manage)));
 }
 
-async function openAssignmentModal(pid) {
-  const [users, questions, assignments] = await Promise.all([
-    API.listUsers(), API.listQuestions(), API.listAssignments(),
+/* Detail pelamar (akses divalidasi di lapisan data) */
+async function openApplicantDetail(pid) {
+  let p;
+  try {
+    p = await API.getApplicant(pid);
+  } catch (err) {
+    toast(err.message || 'Akses ditolak.', 'error');
+    return;
+  }
+  if (!p) return;
+  const [assignments, results, questions] = await Promise.all([
+    API.listAssignments(), API.listResults(), API.listQuestions(),
   ]);
-  const p = users.find(u => u.id === pid);
+  const asg = assignments.find(a => a.participant_id === pid);
+  const res = results.find(r => r.participant_id === pid);
+  const soal = asg ? asg.question_ids.map(qid => questions.find(q => q.id === qid)).filter(Boolean) : [];
+
+  const soalRows = soal.map((q, i) => {
+    const v = res && res.scores ? res.scores[q.id] : undefined;
+    return '<li class="q-item"><span class="chip">' + esc(q.category) + '</span>' +
+      '<p class="q-text">' + esc(q.text) + '</p>' +
+      (typeof v === 'number' ? '<span class="badge badge-blue">' + v + '</span>' : '') +
+      '</li>';
+  }).join('');
+  const w = asg && asg.question_ids.length ? (res ? 'sudah' : 'sedang') : 'belum';
+
+  openModal({
+    title: 'Detail Pelamar',
+    wide: true,
+    body:
+      '<div class="card-row">' + avatarHTML(p, 60) +
+        '<div><div class="cu-name">' + esc(p.name) + '</div>' +
+        '<div class="cu-sub">@' + esc(p.username) + '</div></div></div>' +
+      '<div class="detail-meta">' +
+        '<p><span>Email:</span> ' + (p.email ? esc(p.email) : '—') + '</p>' +
+        '<p><span>Telepon:</span> ' + (p.phone ? esc(p.phone) : '—') + '</p>' +
+        '<p><span>Pendidikan:</span> ' + (p.education ? esc(p.education) : '—') + '</p>' +
+        '<p><span>Alamat:</span> ' + (p.address ? esc(p.address) : '—') + '</p>' +
+        '<p><span>Biodata:</span> ' + (p.biodata_completed
+          ? '<span class="badge badge-green">Lengkap</span>'
+          : '<span class="badge badge-orange">Belum Lengkap</span>') + '</p>' +
+        '<p><span>Status Pelaksanaan:</span> ' + wStatusBadge(w) + '</p>' +
+        '<p><span>Jadwal:</span> ' + (asg && asg.scheduled_at ? fmtDate(asg.scheduled_at) : '—') + '</p>' +
+        (res
+          ? '<p><span>Hasil:</span> ' + statusBadge(res.status) +
+            ' · Total <b>' + (res.total != null ? res.total : '—') + '</b></p>' +
+            '<p><span>Catatan:</span> ' + (res.notes ? esc(res.notes) : '—') + '</p>'
+          : '<p><span>Hasil:</span> <span class="badge badge-gray">Belum dinilai</span></p>') +
+      '</div>' +
+      '<div style="margin-top:14px"><h4 class="card-title">Pertanyaan Diujikan (' + soal.length + ')</h4>' +
+      '<ol class="q-list">' + (soalRows || '<p class="muted">Belum ada pertanyaan ditugaskan.</p>') + '</ol></div>',
+    footer: '<button type="button" class="btn btn-primary" data-close>Tutup</button>',
+  });
+}
+
+async function openAssignmentModal(pid) {
+  let p, questions, assignments;
+  try {
+    // Akses divalidasi di lapisan data — pelamar di luar unit aktif → ditolak
+    p = await API.getApplicant(pid);
+    questions = await API.listQuestions();
+    assignments = await API.listAssignments();
+  } catch (err) {
+    toast(err.message || 'Akses ditolak.', 'error');
+    return;
+  }
   if (!p) return;
   const asg = assignments.find(a => a.participant_id === pid);
   const checked = new Set(asg ? asg.question_ids : []);
@@ -1249,7 +1955,9 @@ async function openAssignmentModal(pid) {
     title: 'Kelola Pertanyaan — ' + p.name,
     wide: true,
     body: '<p class="muted small">Peserta: <b>' + esc(p.name) + '</b> (@' + esc(p.username) + '). ' +
-          'Centang pertanyaan yang akan diujikan, lalu simpan.</p>' +
+          'Centang pertanyaan yang akan diujikan, atur jadwal bila perlu, lalu simpan.</p>' +
+          '<div class="field"><label for="asg-jadwal">Jadwal Wawancara (opsional)</label>' +
+          '<input type="datetime-local" id="asg-jadwal" value="' + fmtLocalDT(asg ? asg.scheduled_at : null) + '"></div>' +
           '<div class="check-list" id="asg-list">' +
           (items || '<p class="muted">Master daftar pertanyaan masih kosong. Minta Superadmin menambahkan pertanyaan.</p>') +
           '</div>',
@@ -1263,11 +1971,19 @@ async function openAssignmentModal(pid) {
       toast('Pilih minimal satu pertanyaan.', 'error');
       return;
     }
-    await API.saveAssignment({
-      participant_id: pid,
-      interviewer_id: state.user.id,
-      question_ids: qids,
-    });
+    const jadwalEl = $('#asg-jadwal');
+    const scheduled_at = jadwalEl && jadwalEl.value ? new Date(jadwalEl.value).toISOString() : null;
+    try {
+      await API.saveAssignment({
+        participant_id: pid,
+        interviewer_id: state.user.id,
+        question_ids: qids,
+        scheduled_at: scheduled_at,
+      });
+    } catch (err) {
+      toast(err.message || 'Gagal menyimpan penugasan.', 'error');
+      return;
+    }
     closeModal();
     toast('Penugasan tersimpan: ' + qids.length + ' pertanyaan ditetapkan.', 'success');
     renderView();
@@ -1746,6 +2462,336 @@ async function confirmDeleteQuestion(id) {
       renderView();
     },
   });
+}
+
+/* ============================== PENGATURAN PEWAWANCARA & UNIT FORMASI ============================== */
+
+const AUDIT_LABEL = {
+  unit_create: 'Menambah unit formasi',
+  examiner_assign: 'Menetapkan penugasan pewawancara',
+  examiner_status: 'Mengubah status penugasan',
+  examiner_revoke: 'Mencabut penugasan pewawancara',
+  applicant_move: 'Menempatkan / memindahkan pelamar',
+  applicant_unassign: 'Melepas penempatan pelamar',
+  assignment_save: 'Menyimpan penugasan soal',
+  examiner_view_applicants: 'Mengakses daftar pelamar',
+  result_save: 'Menyimpan hasil wawancara',
+  user_create: 'Menambah pengguna',
+};
+
+async function adminExaminers(c, title) {
+  // Reset keadaan edit bila pengguna datang dari menu lain
+  if (window.__euaEditView !== 'examiners') window.__euaEdit = null;
+  window.__euaEditView = 'examiners';
+
+  const [units, users, euaList, logs] = await Promise.all([
+    API.listUnits(), API.listUsers(), API.listExaminerAssignments(), API.listAuditLog(25),
+  ]);
+  const examiners = users.filter(u => u.role === 'pewawancara');
+  const nAktif = euaList.filter(x => x.status === 'aktif').length;
+  const edit = window.__euaEdit || null;
+  const editRow = edit ? euaList.find(x => x.id === edit.id) : null;
+
+  const exOpts = examiners.map(u =>
+    '<option value="' + u.id + '"' + (edit && edit.examiner_id === u.id ? ' selected' : '') + '>' +
+    esc(u.name) + ' (@' + esc(u.username) + ')</option>').join('');
+  const unOpts = units.map(u =>
+    '<option value="' + u.id + '"' + (edit && edit.unit_id === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
+
+  // Tabel relasi unit → daftar pewawancara (satu baris per unit)
+  const unitRows = units.map(un => {
+    const chips = euaList.filter(x => x.unit_id === un.id).map(x =>
+      '<span class="assign-chip' + (x.status === 'aktif' ? '' : ' off') + '">' +
+        '<span class="dot"></span><span class="ac-name">' + esc(x.examiner_name) + '</span>' +
+        '<span class="ac-status">' + (x.status === 'aktif' ? 'aktif' : 'nonaktif') + '</span>' +
+        '<span class="ac-actions">' +
+          '<button type="button" class="chip-btn" title="' + (x.status === 'aktif' ? 'Nonaktifkan' : 'Aktifkan') + '" data-eua-toggle="' + x.id + '">' + (x.status === 'aktif' ? icon('x', 12) : icon('check', 12)) + '</button>' +
+          '<button type="button" class="chip-btn" title="Ubah penugasan" data-eua-edit="' + x.id + '">' + icon('edit', 12) + '</button>' +
+          '<button type="button" class="chip-btn" title="Hapus penugasan" data-eua-del="' + x.id + '">' + icon('trash', 12) + '</button>' +
+        '</span>' +
+      '</span>').join('');
+    const aktifUnit = euaList.filter(x => x.unit_id === un.id && x.status === 'aktif').length;
+    return '<tr>' +
+      '<td><div class="cu-name">' + esc(un.name) + '</div>' +
+        '<div class="cu-sub">' + aktifUnit + ' pewawancara aktif</div></td>' +
+      '<td>' + (chips || '<span class="muted small">Belum ada pewawancara ditugaskan</span>') + '</td>' +
+    '</tr>';
+  }).join('');
+
+  const logRows = logs.map(l =>
+    '<tr>' +
+      '<td style="white-space:nowrap">' + fmtDate(l.created_at) + '</td>' +
+      '<td>' + esc(l.actor_name) + '<div class="cu-sub">' + esc(ROLE_LABEL[l.actor_role] || l.actor_role || '-') + '</div></td>' +
+      '<td>' + esc(AUDIT_LABEL[l.action] || l.action) + '</td>' +
+      '<td class="small muted" style="max-width:260px;word-break:break-all">' + esc(JSON.stringify(l.details)).slice(0, 110) + '</td>' +
+    '</tr>').join('');
+
+  c.innerHTML = pageHead(title) +
+    '<div class="grid-stats">' +
+      statCard('unit', 'si-navy', units.length, 'Unit Formasi') +
+      statCard('users', 'si-blue', examiners.length, 'Akun Pewawancara') +
+      statCard('clipboard', 'si-green', nAktif, 'Penugasan Aktif') +
+      statCard('unit', 'si-orange', euaList.length - nAktif, 'Penugasan Nonaktif') +
+    '</div>' +
+    (edit
+      ? '<div class="banner banner-orange"><b>Mengubah penugasan:</b> ' + esc(editRow ? editRow.examiner_name : '?') +
+        ' — ' + esc(editRow ? editRow.unit_name : '?') + '. Pilih pewawancara/unit baru lalu simpan; perubahan unit otomatis mencabut penugasan lama. ' +
+        '<button type="button" class="btn btn-outline btn-sm" id="eua-cancel">Batal</button></div>'
+      : '') +
+    '<div class="card"><h2 class="card-title">Tambah / Ubah Penugasan Pewawancara</h2>' +
+      '<p class="muted small">Satu unit formasi dapat memiliki lebih dari satu pewawancara, dan satu pewawancara dapat ' +
+      'bertugas di lebih dari satu unit. Status <b>nonaktif</b> menahan akses pewawancara sementara tanpa menghapus penugasan.</p>' +
+      '<div class="form-grid">' +
+        '<div class="field"><label for="eua-examiner">Akun Pewawancara</label>' +
+          '<select id="eua-examiner" class="input"><option value="">— Pilih pewawancara —</option>' + exOpts + '</select></div>' +
+        '<div class="field"><label for="eua-unit">Unit Formasi</label>' +
+          '<select id="eua-unit" class="input"><option value="">— Pilih unit —</option>' + unOpts + '</select></div>' +
+        '<div class="field"><label for="eua-status">Status Penugasan</label>' +
+          '<select id="eua-status" class="input">' +
+          '<option value="aktif"' + (!edit || edit.status === 'aktif' ? ' selected' : '') + '>Aktif</option>' +
+          '<option value="nonaktif"' + (edit && edit.status === 'nonaktif' ? ' selected' : '') + '>Nonaktif</option>' +
+          '</select></div>' +
+        '<div class="field"><label>&nbsp;</label><button type="button" class="btn btn-primary" id="eua-save">' + icon('check', 15) + ' Simpan Penugasan</button></div>' +
+      '</div></div>' +
+    '<div class="card"><h2 class="card-title">Relasi Unit Formasi × Pewawancara</h2>' +
+      (unitRows
+        ? '<div class="table-wrap"><table class="table">' +
+          '<thead><tr><th style="width:300px">Unit Formasi</th><th>Pewawancara yang Ditugaskan</th></tr></thead>' +
+          '<tbody>' + unitRows + '</tbody></table></div>'
+        : emptyState('unit', 'Belum ada unit formasi', 'Tambahkan unit formasi terlebih dahulu pada kartu di bawah.')) +
+    '</div>' +
+    '<div class="card"><h2 class="card-title">Tambah Unit Formasi</h2>' +
+      '<p class="muted small">Nama unit harus unik — sistem menolak duplikasi otomatis. Unit yang sudah ada tidak dibuat ulang.</p>' +
+      '<div class="toolbar">' +
+        '<input id="new-unit-name" class="input search-input" placeholder="mis. RSUD Aji Muhammad Idris">' +
+        '<button type="button" class="btn btn-primary btn-sm" id="unit-add">' + icon('plus', 14) + ' Tambah</button>' +
+      '</div></div>' +
+    '<div class="card"><h2 class="card-title">Log Aktivitas Terbaru</h2>' +
+      '<p class="muted small">Audit seluruh aktivitas penting: perubahan penugasan, distribusi pelamar, akses daftar ' +
+      'pelamar oleh pewawancara, penyimpanan hasil wawancara, dan lainnya.</p>' +
+      (logRows
+        ? '<div class="table-wrap"><table class="table">' +
+          '<thead><tr><th>Waktu</th><th>Pengguna</th><th>Aktivitas</th><th>Data</th></tr></thead>' +
+          '<tbody>' + logRows + '</tbody></table></div>'
+        : '<p class="muted small">Belum ada aktivitas tercatat.</p>') +
+    '</div>';
+
+  $('#eua-save').addEventListener('click', async () => {
+    const examiner_id = $('#eua-examiner').value;
+    const unit_id = $('#eua-unit').value;
+    const status = $('#eua-status').value;
+    if (!examiner_id || !unit_id) {
+      toast('Pilih akun pewawancara dan unit formasi.', 'error');
+      return;
+    }
+    try {
+      const editing = window.__euaEdit;
+      if (editing && (editing.examiner_id !== examiner_id || editing.unit_id !== unit_id)) {
+        // Perubahan pasangan (pindah unit / ganti pewawancara) = cabut yang lama
+        await API.deleteExaminerAssignment(editing.id);
+      }
+      await API.saveExaminerAssignment({ examiner_id, unit_id, status });
+      window.__euaEdit = null;
+      toast('Penugasan pewawancara tersimpan di database.', 'success');
+      renderView();
+    } catch (err) {
+      toast(err.message || 'Gagal menyimpan penugasan.', 'error');
+    }
+  });
+
+  if (edit) {
+    $('#eua-cancel').addEventListener('click', () => {
+      window.__euaEdit = null;
+      renderView();
+    });
+  }
+
+  $('#unit-add').addEventListener('click', async () => {
+    const name = $('#new-unit-name').value.trim();
+    if (!name) { toast('Tuliskan nama unit formasi.', 'error'); return; }
+    try {
+      await API.createUnit(name);
+      toast('Unit formasi ditambahkan.', 'success');
+      renderView();
+    } catch (err) {
+      toast(err.message || 'Gagal menambah unit.', 'error');
+    }
+  });
+
+  $$('button[data-eua-toggle]', c).forEach(btn =>
+    btn.addEventListener('click', () => {
+      const row = euaList.find(x => x.id === btn.dataset.euaToggle);
+      if (!row) return;
+      const next = row.status === 'aktif' ? 'nonaktif' : 'aktif';
+      API.setExaminerAssignmentStatus(row.id, next)
+        .then(() => {
+          toast('Penugasan ' + (next === 'aktif' ? 'diaktifkan' : 'dinonaktifkan') + '. Perubahan langsung berlaku.', 'success');
+          renderView();
+        })
+        .catch(err => toast(err.message || 'Gagal mengubah status.', 'error'));
+    }));
+
+  $$('button[data-eua-edit]', c).forEach(btn =>
+    btn.addEventListener('click', () => {
+      const row = euaList.find(x => x.id === btn.dataset.euaEdit);
+      if (!row) return;
+      window.__euaEdit = { id: row.id, examiner_id: row.examiner_id, unit_id: row.unit_id, status: row.status };
+      renderView();
+    }));
+
+  $$('button[data-eua-del]', c).forEach(btn =>
+    btn.addEventListener('click', () => {
+      const row = euaList.find(x => x.id === btn.dataset.euaDel);
+      if (!row) return;
+      confirmDialog({
+        title: 'Hapus Penugasan',
+        message: 'Cabut penugasan <b>' + esc(row.examiner_name) + '</b> dari unit <b>' + esc(row.unit_name) + '</b>? ' +
+          'Pewawancara tidak akan lagi dapat mengakses pelamar unit tersebut.',
+        okLabel: 'Cabut',
+        onOk: async () => {
+          try {
+            await API.deleteExaminerAssignment(row.id);
+            toast('Penugasan dicabut. Perubahan langsung berlaku.', 'success');
+            renderView();
+          } catch (err) { toast(err.message || 'Gagal mencabut penugasan.', 'error'); }
+        },
+      });
+    }));
+}
+
+/* ============================== DISTRIBUSI PELAMAR PER UNIT FORMASI ============================== */
+
+async function adminDistribusi(c, title) {
+  if (window.__dSelView !== 'distribusi') window.__dSel = [];
+  window.__dSelView = 'distribusi';
+
+  const [units, rows] = await Promise.all([
+    API.listUnits(), API.listApplicantAssignments(),
+  ]);
+  const unitFilter = ($('#d-unit-filter') ? $('#d-unit-filter').value : 'all');
+  const placed = rows.filter(r => r.unit_id);
+  const belum = rows.length - placed.length;
+  const selSet = new Set(window.__dSel || []);
+
+  const filtered = rows.filter(r => {
+    if (unitFilter === 'none') return !r.unit_id;
+    if (unitFilter === 'all') return true;
+    return r.unit_id === unitFilter;
+  });
+
+  const trows = filtered.map(r => {
+    const unitOpts = '<option value="">' + (r.unit_id ? '— lepas penempatan —' : '— belum ditempatkan —') + '</option>' +
+      units.map(u => '<option value="' + u.id + '"' + (r.unit_id === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
+    return '<tr>' +
+      '<td><input type="checkbox" class="row-check" data-app="' + r.applicant_id + '"' + (selSet.has(r.applicant_id) ? ' checked' : '') + ' aria-label="Pilih pelamar"></td>' +
+      '<td><div class="cell-user">' + avatarHTML(r, 34) + '<div><div class="cu-name">' + esc(r.applicant_name) + '</div>' +
+        '<div class="cu-sub">@' + esc(r.applicant_username) + '</div></div></div></td>' +
+      '<td>' + (r.unit_name ? '<span class="chip">' + esc(r.unit_name) + '</span>' : '<span class="badge badge-orange">Belum</span>') + '</td>' +
+      '<td>' + wStatusBadge(r.w_status) + '</td>' +
+      '<td>' + (r.scheduled_at ? fmtDate(r.scheduled_at) : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + (r.result_status ? statusBadge(r.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
+      '<td class="td-num">' + (r.result_total != null ? r.result_total : '—') + '</td>' +
+      '<td><select class="input select-filter sel-unit" data-app="' + r.applicant_id + '">' + unitOpts + '</select></td>' +
+    '</tr>';
+  }).join('');
+
+  const unitCounts = units.map(u =>
+    statCard('unit', 'si-navy', placed.filter(r => r.unit_id === u.id).length, u.name)).join('');
+
+  c.innerHTML = pageHead(title) +
+    '<div class="grid-stats">' +
+      statCard('users', 'si-blue', rows.length, 'Total Pelamar') +
+      statCard('unit', 'si-green', placed.length, 'Sudah Ditempatkan') +
+      statCard('clock', 'si-orange', belum, 'Belum Ditempatkan') +
+      statCard('unit', 'si-navy', units.length, 'Unit Formasi') +
+    '</div>' +
+    (units.length
+      ? '<div class="grid-stats">' + unitCounts + '</div>'
+      : '') +
+    '<div class="card">' +
+      '<h2 class="card-title">Distribusi Pelamar per Unit Formasi</h2>' +
+      '<p class="muted small">Pilih unit pada kolom <b>Ubah Penempatan</b> untuk menetapkan / memindahkan pelamar secara individual, ' +
+      'atau centang beberapa pelamar lalu gunakan <b>distribusi massal</b>. Penempatan tersimpan di database ' +
+      '(tabel <code>applicant_unit_assignments</code>) dan langsung berlaku bagi akses pewawancara.</p>' +
+      '<div class="toolbar">' +
+        '<select id="d-unit-filter" class="input select-filter">' +
+          '<option value="all">Semua Unit</option>' +
+          '<option value="none"' + (unitFilter === 'none' ? ' selected' : '') + '>Belum Ditempatkan</option>' +
+          units.map(u => '<option value="' + u.id + '"' + (unitFilter === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('') +
+        '</select>' +
+        '<select id="d-bulk-unit" class="input select-filter">' +
+          '<option value="">— Distribusi massal ke unit —</option>' +
+          units.map(u => '<option value="' + u.id + '">' + esc(u.name) + '</option>').join('') +
+        '</select>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="d-bulk-apply">' + icon('distribusi', 14) + ' Terapkan ke Terpilih</button>' +
+        '<span class="badge badge-navy" id="d-sel-info">0 pelamar terpilih</span>' +
+      '</div>' +
+      (filtered.length
+        ? '<div class="table-wrap"><table class="table">' +
+          '<thead><tr><th style="width:36px"></th><th>Pelamar</th><th>Unit Saat Ini</th><th>Pelaksanaan</th><th>Jadwal</th><th>Status Hasil</th><th class="th-num">Nilai</th><th style="width:240px">Ubah Penempatan</th></tr></thead>' +
+          '<tbody>' + trows + '</tbody></table></div>'
+        : emptyState('users', 'Tidak ada pelamar pada filter ini', 'Ubah filter, atau tempatkan pelamar baru dari filter "Belum Ditempatkan".')) +
+    '</div>';
+
+  const syncBulk = () => {
+    const ids = $$('.row-check:checked', c).map(ch => ch.dataset.app);
+    window.__dSelView = 'distribusi';
+    window.__dSel = ids;
+    $('#d-sel-info').textContent = ids.length + ' pelamar terpilih';
+    $('#d-bulk-apply').disabled = !ids.length;
+  };
+  $$('.row-check', c).forEach(ch => ch.addEventListener('change', syncBulk));
+  syncBulk();
+
+  $('#d-unit-filter').addEventListener('change', () => renderView());
+
+  $('#d-bulk-apply').addEventListener('click', () => {
+    const ids = $$('.row-check:checked', c).map(ch => ch.dataset.app);
+    const unitId = $('#d-bulk-unit').value;
+    if (!ids.length) { toast('Centang minimal satu pelamar.', 'error'); return; }
+    if (!unitId) { toast('Pilih unit formasi tujuan.', 'error'); return; }
+    const un = units.find(u => u.id === unitId);
+    confirmDialog({
+      title: 'Distribusi Massal',
+      message: 'Tempatkan <b>' + ids.length + '</b> pelamar terpilih ke unit <b>' + esc(un ? un.name : '?') + '</b>? ' +
+        'Pelamar yang sudah memiliki unit akan dipindahkan ke unit ini.',
+      okLabel: 'Terapkan',
+      onOk: async () => {
+        try {
+          const r = await API.assignApplicants(ids, unitId);
+          window.__dSel = [];
+          toast(r.count + ' pelamar ditempatkan di ' + r.unit.name + '.', 'success');
+          renderView();
+        } catch (err) { toast(err.message || 'Gagal mendistribusikan.', 'error'); }
+      },
+    });
+  });
+
+  $$('.sel-unit', c).forEach(sel => sel.addEventListener('change', () => {
+    const id = sel.dataset.app;
+    const val = sel.value;
+    if (!val) {
+      confirmDialog({
+        title: 'Lepas Penempatan',
+        message: 'Lepas penempatan pelamar ini? Pelamar menjadi "belum ditempatkan" dan tidak dapat diakses pewawancara mana pun.',
+        okLabel: 'Lepas',
+        onOk: async () => {
+          try {
+            await API.removeApplicantAssignment(id);
+            toast('Penempatan dilepas.', 'success');
+            renderView();
+          } catch (err) { toast(err.message || 'Gagal.', 'error'); }
+        },
+      });
+      return;
+    }
+    API.assignApplicants([id], val)
+      .then(r => {
+        toast('Pelamar ditempatkan di ' + r.unit.name + '.', 'success');
+        renderView();
+      })
+      .catch(err => toast(err.message || 'Gagal menempatkan pelamar.', 'error'));
+  }));
 }
 
 /* ==== BAGIAN 5 ==== */

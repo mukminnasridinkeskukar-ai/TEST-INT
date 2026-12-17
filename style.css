@@ -701,3 +701,53 @@ input, select, textarea { font-family: inherit; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* ============================ PENGATURAN PEWAWANCARA & DISTRIBUSI ============================ */
+
+.si-red { background: linear-gradient(135deg, #F87171, var(--red-600)); }
+
+.unit-tags {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  justify-content: flex-end;
+}
+.unit-tags .badge { display: inline-flex; align-items: center; gap: 5px; }
+
+/* Chip penugasan pewawancara pada tabel relasi unit × pewawancara */
+.assign-chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  background: var(--navy-50);
+  border: 1px solid var(--navy-100);
+  border-radius: 999px;
+  padding: 4px 6px 4px 10px;
+  margin: 3px 8px 3px 0;
+  font-size: 0.78rem;
+}
+.assign-chip .dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--green-500);
+  box-shadow: 0 0 5px rgba(16, 185, 129, 0.6);
+  flex: none;
+}
+.assign-chip.off { border-style: dashed; background: #F6F7F9; }
+.assign-chip.off .dot { background: #B6C2D4; box-shadow: none; }
+.assign-chip .ac-name { font-weight: 700; color: var(--navy-800); }
+.assign-chip .ac-status { font-size: 0.68rem; color: var(--muted); font-weight: 600; }
+.assign-chip .ac-actions { display: inline-flex; gap: 2px; }
+.chip-btn {
+  border: 0; background: transparent; color: var(--muted);
+  width: 22px; height: 22px; border-radius: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+}
+.chip-btn:hover { background: var(--navy-100); color: var(--navy-800); }
+
+/* Checkbox pilih baris (distribusi massal) */
+.row-check { width: 16px; height: 16px; accent-color: var(--navy-600); cursor: pointer; }
+
+.sel-unit { min-width: 200px; }
+
+@media (max-width: 640px) {
+  .unit-tags { justify-content: flex-start; }
+  .assign-chip { flex-wrap: wrap; }
+  .sel-unit { min-width: 150px; }
+}
