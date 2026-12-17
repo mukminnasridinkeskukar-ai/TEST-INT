@@ -1,34 +1,47 @@
 -- ============================================================================
--- TEST-INT — Skema Database untuk Neon PostgreSQL (serverless)
--- Jalankan di Neon Console (SQL Editor) atau via psql.
--- Setelah skema dibuat, arahkan REST API ke database ini dan set
--- API_BASE di script.js (lihat README.md bagian "Migrasi ke Neon").
+-- TEST-INT — Skema Database Neon PostgreSQL (schema: testint)
+-- ----------------------------------------------------------------------------
+-- Aplikasi TEST-INT membuat skema ini SECARA OTOMATIS saat pertama kali
+-- terhubung (CREATE SCHEMA/TABLE IF NOT EXISTS + seed data dummy bila kosong),
+-- jadi menjalankan file ini secara manual TIDAK wajib.
+--
+-- File ini disediakan untuk: (a) dokumentasi struktur, (b) setup manual via
+-- Neon Console (SQL Editor) atau psql bila diinginkan.
+--
+-- CATATAN PENTING:
+-- - Database Neon ini juga berisi tabel aplikasi lain di schema `public`
+--   (peserta, skill_materi, wawancara_*, settings, ...). TEST-INT memakai
+--   schema terpisah `testint` agar tidak saling mengganggu.
+-- - Kolom `password` menyimpan password demo sebagai teks polos sesuai
+--   perilaku aplikasi demo. Untuk produksi: gunakan password_hash
+--   (bcrypt/argon2) dan verifikasi di server, jangan di browser.
 -- ============================================================================
 
+CREATE SCHEMA IF NOT EXISTS testint;
+
 -- ---------------------------------------------------------------------------
--- Tabel: users
--- Semua akun aplikasi: peserta, pewawancara, superadmin.
+-- Tabel: users — semua akun aplikasi (peserta, pewawancara, superadmin)
 -- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS users (
-  id                 TEXT PRIMARY KEY,                       -- uid() dari frontend / gen_random_uuid()::text
+CREATE TABLE IF NOT EXISTS testint.users (
+  id                 TEXT PRIMARY KEY,          -- uid() dari aplikasi
   username           TEXT NOT NULL UNIQUE,
-  password_hash      TEXT NOT NULL,                          -- WAJIB di-hash di server (bcrypt/argon2); JANGAN simpan plain
+  password           TEXT NOT NULL,             -- DEMO: teks polos; produksi: password_hash + verifikasi server
   role               TEXT NOT NULL CHECK (role IN ('peserta', 'pewawancara', 'superadmin')),
   name               TEXT NOT NULL,
   email              TEXT DEFAULT '',
   phone              TEXT DEFAULT '',
   address            TEXT DEFAULT '',
   education          TEXT DEFAULT '',
-  photo              TEXT,                                   -- URL atau data URL foto profil
+  photo              TEXT,                      -- URL atau data URL foto profil (dikompresi di browser)
   biodata_completed  BOOLEAN NOT NULL DEFAULT FALSE,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- ---------------------------------------------------------------------------
--- Tabel: questions  (master list pertanyaan — dikelola Superadmin)
+-- Tabel: questions — master list pertanyaan (dikelola Superadmin)
 -- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS questions (
+CREATE TABLE IF NOT EXISTS testint.questions (
   id          TEXT PRIMARY KEY,
   text        TEXT NOT NULL,
   category    TEXT NOT NULL DEFAULT 'Umum',
@@ -36,17 +49,15 @@ CREATE TABLE IF NOT EXISTS questions (
 );
 
 -- ---------------------------------------------------------------------------
--- Tabel: assignments
--- Daftar pertanyaan yang diujikan (dicentang pewawancara) untuk tiap peserta.
--- Satu baris per peserta → UNIQUE(participant_id) untuk dukung upsert.
--- question_ids disimpan JSONB (array id questions), sesuai struktur frontend.
--- Alternatif yang lebih raleasional: tabel pivot assignment_questions
--- (assignment_id, question_id) — lihat komentar di akhir file.
+-- Tabel: assignments — daftar pertanyaan yang diujikan per peserta.
+-- Satu baris per peserta (UNIQUE participant_id) → INSERT ... ON CONFLICT
+-- DO UPDATE (upsert), persis seperti perilaku API.saveAssignment di aplikasi.
+-- question_ids: JSONB array id questions, sesuai struktur frontend.
 -- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS assignments (
+CREATE TABLE IF NOT EXISTS testint.assignments (
   id              TEXT PRIMARY KEY,
-  participant_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  interviewer_id  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  participant_id  TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  interviewer_id  TEXT REFERENCES testint.users(id) ON DELETE SET NULL,
   question_ids    JSONB NOT NULL DEFAULT '[]',
   created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -54,17 +65,16 @@ CREATE TABLE IF NOT EXISTS assignments (
 );
 
 -- ---------------------------------------------------------------------------
--- Tabel: results
--- Hasil penilaian wawancara: nilai per pertanyaan (JSONB), total (rata-rata
--- skala 0-100), catatan, dan status kelulusan. Satu baris per peserta.
+-- Tabel: results — hasil penilaian wawancara per peserta (upsert juga).
+-- scores: JSONB {"<question_id>": 0..100}; total: REAL (angka rata-rata).
 -- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS results (
+CREATE TABLE IF NOT EXISTS testint.results (
   id              TEXT PRIMARY KEY,
-  assignment_id   TEXT REFERENCES assignments(id) ON DELETE SET NULL,
-  participant_id  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  interviewer_id  TEXT REFERENCES users(id) ON DELETE SET NULL,
-  scores          JSONB NOT NULL DEFAULT '{}',              -- {"<question_id>": 0..100}
-  total           NUMERIC(5,2),                             -- rata-rata nilai
+  assignment_id   TEXT REFERENCES testint.assignments(id) ON DELETE SET NULL,
+  participant_id  TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  interviewer_id  TEXT REFERENCES testint.users(id) ON DELETE SET NULL,
+  scores          JSONB NOT NULL DEFAULT '{}',
+  total           REAL,
   notes           TEXT DEFAULT '',
   status          TEXT NOT NULL DEFAULT 'menunggu'
                   CHECK (status IN ('menunggu', 'lulus', 'tidak_lulus')),
@@ -74,22 +84,22 @@ CREATE TABLE IF NOT EXISTS results (
 );
 
 -- ---------------------------------------------------------------------------
--- Index untuk kebutuhan query dashboard
+-- Index untuk query dashboard
 -- ---------------------------------------------------------------------------
-CREATE INDEX IF NOT EXISTS idx_users_role          ON users(role);
-CREATE INDEX IF NOT EXISTS idx_assignments_p       ON assignments(participant_id);
-CREATE INDEX IF NOT EXISTS idx_results_p           ON results(participant_id);
-CREATE INDEX IF NOT EXISTS idx_results_status      ON results(status);
+CREATE INDEX IF NOT EXISTS ti_users_role      ON testint.users(role);
+CREATE INDEX IF NOT EXISTS ti_assignments_p   ON testint.assignments(participant_id);
+CREATE INDEX IF NOT EXISTS ti_results_p       ON testint.results(participant_id);
+CREATE INDEX IF NOT EXISTS ti_results_status  ON testint.results(status);
 
 -- ---------------------------------------------------------------------------
--- ALTERNATIF PIVOT (opsional, pengganti question_ids JSONB):
---
--- CREATE TABLE assignment_questions (
---   assignment_id  TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
---   question_id    TEXT NOT NULL REFERENCES questions(id)   ON DELETE CASCADE,
---   PRIMARY KEY (assignment_id, question_id)
--- );
---
--- Bila memakai pivot, ganti question_ids di API.saveAssignment menjadi
--- INSERT ... ON CONFLICT DO NOTHING / DELETE lalu INSERT ulang.
+-- Pemetaan operasi UI → SQL (yang dipakai aplikasi):
+--   login                      → SELECT ... WHERE lower(username)=lower($1)
+--   kelola pengguna (CRUD)     → INSERT/UPDATE/DELETE testint.users
+--   hapus peserta              → DELETE users (penugasan & hasil ikut: CASCADE)
+--   hapus pertanyaan           → UPDATE assignments (filter jsonb), UPDATE
+--                                results (scores - id, total dihitung ulang),
+--                                lalu DELETE questions
+--   kelola soal peserta        → INSERT ... ON CONFLICT (participant_id) DO UPDATE
+--   simpan penilaian           → INSERT ... ON CONFLICT (participant_id) DO UPDATE
+--   ekspor                     → SELECT semua tabel, dibundel di browser
 -- ---------------------------------------------------------------------------

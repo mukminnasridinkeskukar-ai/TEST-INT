@@ -4,8 +4,10 @@ Aplikasi web multi-user untuk pelaksanaan tes wawancara dengan 3 role:
 **Peserta**, **Pewawancara**, dan **Superadmin**.
 
 Dibuat dengan **HTML + CSS + JavaScript vanilla (tanpa framework)** — siap
-di-deploy ke **GitHub Pages**, dan strukturnya siap dimigrasikan ke
-**Neon PostgreSQL** (serverless).
+di-deploy ke **GitHub Pages** — dan **terhubung langsung ke database
+PostgreSQL serverless Neon** dari browser (driver resmi Neon di-vendor lokal).
+Semua data (akun, pertanyaan, penugasan, hasil) disimpan di Neon; browser
+hanya menyimpan sesi login di `localStorage`.
 
 ## Struktur File
 
@@ -13,22 +15,56 @@ di-deploy ke **GitHub Pages**, dan strukturnya siap dimigrasikan ke
 | --- | --- |
 | `index.html` | Halaman utama (landing/splash, login, shell dashboard) |
 | `style.css` | Seluruh styling (navy + putih + aksen hijau/oranye, responsif) |
-| `script.js` | Seluruh logika: data layer (localStorage + API siap Neon), auth, router, semua view |
-| `schema.sql` | Struktur tabel untuk Neon PostgreSQL (`users`, `questions`, `assignments`, `results`) |
+| `script.js` | Seluruh logika: modul `NeonDB` (koneksi + skema otomatis), `API` berbasis SQL, auth, router, semua view |
+| `vendor/neon-serverless.mjs` | Driver resmi `@neondatabase/serverless` (bundle ESM, di-vendor agar tidak bergantung CDN) |
+| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `assignments`, `results`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
 | `README.md` | Dokumen ini |
 
 ## Cara Menjalankan (Lokal)
 
-1. Simpan semua file di satu folder.
-2. Buka `index.html` di browser, **atau** (disarankan) jalankan server statis:
+1. Simpan semua file di satu folder (jaga `vendor/` tetap sejajar dengan
+   `index.html`).
+2. Jalankan server statis (direkomendasikan):
    ```bash
    npx serve .        # atau: python3 -m http.server 8080
    ```
-3. Aplikasi langsung berjalan dengan **data dummy** di localStorage.
+   Membuka `index.html` langsung dari file:// juga bisa, tetapi beberapa
+   browser membatasi dynamic import modul dari file://.
+3. Saat dibuka, splash menampilkan status **"Menghubungkan ke database
+   Neon..."**. Saat pertama kali terhubung:
+   - schema `testint` + keempat tabel dibuat otomatis (idempoten),
+   - data dummy di-seed bila tabel masih kosong,
+   - lalu halaman login tampil.
+4. Indikator koneksi selalu terlihat di kanan atas topbar: titik **hijau**
+   (terhubung), **oranye** (menyambung), **merah** (gagal + tombol *Coba
+   Lagi* di splash).
 
-> Catatan: foto profil disimpan sebagai data URL di localStorage, jadi tidak
-> butuh server. Bila data terasa "macet" setelah eksperimen, jalankan di
-> console browser: `localStorage.clear()` lalu refresh (data dummy dibuat ulang).
+Bila koneksi gagal (offline / kredensial berubah), splash menampilkan pesan
+error database dan tombol **Coba Lagi** — aplikasi sengaja tidak menjalankan
+mode offline, agar data selalu konsisten dengan Neon.
+
+## Koneksi Neon
+
+- Connection string ada di `script.js` → konstanta `NEON_CONNECTION_STRING`.
+  Ganti di satu tempat tersebut bila pindah project/branch Neon.
+- Aplikasi memakai **schema `testint`** pada database `neondb` — database ini
+  juga berisi tabel aplikasi lain di schema `public`; keduanya tidak saling
+  mengganggu. Jangan menghapus schema `public` milik aplikasi lain.
+- Dua mode koneksi (otomatis):
+  1. **HTTP** — `neon()` driver mengirim query lewat HTTPS ke proxy Neon
+     (tanpa koneksi tetap, cocok untuk serverless/static hosting).
+  2. **WebSocket** — fallback bila HTTP gagal (mis. CORS): protokol
+     PostgreSQL berjalan di atas `wss://` via `Pool` driver.
+- Skema & seed otomatis dibuat idempoten (ID dummy deterministik +
+  `ON CONFLICT DO NOTHING`), sehingga aman dibuka dari banyak browser sekaligus.
+
+> **PERINGATAN KEAMANAN (penting untuk produksi):** connection string
+> tertanam di `script.js` yang berjalan di browser — setiap pengunjung halaman
+> dapat membacanya, artinya dapat membaca/mengubah seluruh data. Untuk
+> produksi: (1) letakkan REST API kecil (serverless function) sebagai proxy
+> dan simpan kredensial di environment variable, (2) buat role Neon dengan hak
+> terbatas, (3) hash password (bcrypt/argon2) dan verifikasi di server.
+> Setup saat ini hanya untuk demo/testing.
 
 ## Akun Demo
 
@@ -43,24 +79,27 @@ di-deploy ke **GitHub Pages**, dan strukturnya siap dimigrasikan ke
 
 ## Alur Aplikasi
 
-1. **Landing page** tampil 3 detik saat pertama membuka aplikasi (belum login),
-   lalu otomatis pindah ke halaman login.
-2. Login (divalidasi) → disimpan di `localStorage` sebagai sesi; selama sesi
-   ada, buka ulang aplikasi langsung masuk ke dashboard (tanpa splash/login).
+1. **Landing page** tampil saat membuka aplikasi: splash menampilkan progres
+   koneksi database, lalu (untuk pengunjung baru) tetap tampil sampai total
+   3 detik sebelum pindah ke halaman login.
+2. Login (divalidasi terhadap tabel `users` di Neon) → token sesi disimpan di
+   `localStorage`; selama sesi ada, buka ulang aplikasi langsung masuk ke
+   dashboard (validasi ulang akun ke Neon; akun yang dihapus tidak bisa lagi
+   masuk).
 3. **Logout** tersedia di topbar setiap dashboard.
 
 ### Fitur per Role
 
 - **Peserta** — Dashboard ringkas; formulir **Biodata wajib foto profil**
-  (dikompresi otomatis, validasi nama/email/telepon/alamat/pendidikan);
-  **Daftar Pertanyaan** (hanya soal yang dicentang pewawancara);
-  **Hasil Wawancara** (nilai per soal, total, catatan, status lulus/tidak lulus).
-  Tidak ada tombol Download/Upload/Print di halaman peserta (satu-satunya
-  upload adalah foto profil, sesuai kebutuhan biodata).
+  (dikompresi otomatis di browser, validasi nama/email/telepon/alamat/
+  pendidikan); **Daftar Pertanyaan** (hanya soal yang dicentang pewawancara);
+  **Hasil Wawancara** (nilai per soal, total, catatan, status lulus/tidak
+  lulus). Tidak ada tombol Download/Upload/Print di halaman peserta
+  (satu-satunya upload adalah foto profil, sesuai kebutuhan biodata).
 - **Pewawancara** — Dashboard statistik; **Peserta Tes** (data peserta +
-  centang soal yang diujikan → tersimpan sebagai *assignment*); **Daftar
-  Pertanyaan** master (read-only); **Hasil Uji** (nilai per soal 0–100, total
-  otomatis, catatan, status Lulus/Tidak Lulus/Menunggu).
+  centang soal yang diujikan → tersimpan sebagai *assignment* di Neon);
+  **Daftar Pertanyaan** master (read-only); **Hasil Uji** (nilai per soal
+  0–100, total otomatis, catatan, status Lulus/Tidak Lulus/Menunggu).
   Tidak ada tombol Download/Upload/Print di halaman pewawancara.
 - **Superadmin** — Dashboard statistik; CRUD penuh **Pengguna** (semua role,
   proteksi hapus diri sendiri & superadmin terakhir), CRUD **Pertanyaan**,
@@ -69,40 +108,32 @@ di-deploy ke **GitHub Pages**, dan strukturnya siap dimigrasikan ke
 
 ### Catatan desain data
 
-- `assignments` dan `results` satu baris per peserta (upsert), sama seperti
-  konstanta `UNIQUE(participant_id)` pada `schema.sql`.
-- Hapus peserta → penugasan & hasil ikut terhapus (cascade).
-- Hapus pertanyaan → id-nya dibersihkan dari `assignments.question_ids` dan
-  `results.scores`, lalu total dihitung ulang.
+- `assignments` dan `results` satu baris per peserta → `UNIQUE(participant_id)`
+  dengan upsert `INSERT ... ON CONFLICT (participant_id) DO UPDATE`.
+- Hapus peserta → penugasan & hasil ikut terhapus (`ON DELETE CASCADE`).
+- Hapus pertanyaan → id-nya dibersihkan dari `assignments.question_ids`
+  (filter jsonb) dan `results.scores` (operator `scores - id`), lalu total
+  dihitung ulang di aplikasi.
+- Foto profil disimpan sebagai data URL (kolom `photo` TEXT) — praktis untuk
+  demo; untuk produksi sebaiknya disimpan di object storage dan database hanya
+  menyimpan URL-nya.
 
 ## Deploy ke GitHub Pages
 
 1. Buat repository GitHub, mis. `test-int`.
-2. Push keempat file aplikasi (`index.html`, `style.css`, `script.js`, dan
-   opsional `schema.sql`) ke branch `main`.
-3. GitHub → **Settings → Pages → Build and deployment**:
-   Source: *Deploy from a branch*, Branch: `main`, folder `/ (root)` → Save.
-4. Buka `https://<username>.github.io/test-int/`.
+2. Push seluruh isi folder ini (`index.html`, `style.css`, `script.js`,
+   `vendor/`, dan opsional `schema.sql` + `README.md`) ke branch `main`.
+3. GitHub → **Settings → Pages → Build and deployment**: Source *Deploy from
+   a branch*, Branch `main`, folder `/ (root)` → Save.
+4. Buka `https://<username>.github.io/test-int/` — aplikasi langsung terhubung
+   ke Neon yang sama, data antar-browser konsisten.
 
-## Migrasi ke Neon PostgreSQL
+## Endpoint REST (referensi bila nanti memakai backend proxy)
 
-1. Buat project di [neon.tech](https://neon.tech), jalankan isi `schema.sql`
-   di SQL Editor.
-2. Bangun REST API kecil (mis. Express/Hono pada serverless function) yang
-   membaca `DATABASE_URL` Neon dan mengekspos endpoint yang sudah tercantum
-   di komentar tiap fungsi pada objek `API` di `script.js`:
-   - `POST /api/login`, `GET|POST /api/users`, `GET|PUT|DELETE /api/users/:id`
-   - `GET|POST /api/questions`, `GET|PUT|DELETE /api/questions/:id`
-   - `GET /api/assignments`, `POST /api/assignments` (upsert per peserta)
-   - `GET /api/results`, `POST /api/results` (upsert per peserta), `DELETE /api/results/:id`
-3. Di `script.js`, set `API_BASE = 'https://api-anda.example'` dan ganti isi
-   tiap fungsi `API.*` dengan `fetch()` (contoh endpoint ada di komentar).
-   **Kode UI tidak perlu diubah** karena seluruh render memanggil `API` secara
-   `await`.
-4. Keamanan: verifikasi login dan hashing password (`bcrypt`/`argon2`)
-   dilakukan di server, bukan di frontend.
-
-## Rencana REST API (ringkas)
+Bila ingin menutup kredensial dari klien, buat REST API kecil yang membaca
+`DATABASE_URL` Neon (isi SQL-nya sudah ada di tiap fungsi `API.*` pada
+`script.js`) lalu ganti isi `API.*` dengan `fetch()` — kode UI tidak perlu
+diubah karena selalu memanggil `API` secara `await`:
 
 ```
 POST   /api/login                  { username, password } → { user }

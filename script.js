@@ -3,30 +3,45 @@
 /* ============================================================================
    TEST-INT — Sistem Tes Wawancara (vanilla JS, tanpa framework)
    ----------------------------------------------------------------------------
-   MIGRASI KE NEON (PostgreSQL serverless):
-   - Saat ini seluruh data disimpan di localStorage agar aplikasi langsung
-     bisa dijalankan di browser (ada data dummy bawaan).
-   - Semua akses data dibungkus dalam satu objek `API` yang bersifat async.
-     Untuk beralih ke Neon:
-       1) Jalankan schema.sql pada database Neon Anda
-          (tabel: users, questions, assignments, results).
-       2) Buat REST API (mis. Express/Hono / Neon serverless function) yang
-          mengekspos endpoint sesuai komentar di tiap fungsi API.* di bawah.
-       3) Set konstanta API_BASE menjadi base URL API, lalu ganti isi fungsi
-          dengan fetch() (contoh sudah disiapkan di komentar).
-     Kode UI tidak perlu diubah karena selalu memanggil API dengan `await`.
+   DATABASE: PostgreSQL serverless NEON — TERHUBUNG LANGSUNG dari browser.
+   - Driver resmi @neondatabase/serverless sudah di-vendor ke
+     ./vendor/neon-serverless.mjs (fallback CDN bila file tidak ada).
+   - Saat pertama terhubung, aplikasi MEMBUAT SKEMA `testint` (CREATE TABLE
+     IF NOT EXISTS) dan mengisi data dummy bila tabel masih kosong —
+     idempoten, aman dijalankan berulang.
+   - Semua operasi (login, CRUD, penilaian, ekspor) adalah query SQL nyata
+     ke Neon melalui objek `API` di bawah. Mode koneksi: HTTP (fetch) dengan
+     fallback otomatis ke WebSocket (protokol pg over wss, kebal CORS).
+   - Database Neon yang dipakai juga berisi tabel aplikasi lain pada schema
+     `public`; TEST-INT memakai schema terpisah `testint` agar tidak saling
+     mengganggu.
+   - PERINGATAN KEAMANAN: connection string tertanam di file sisi klien dan
+     dapat dilihat semua pengunjung halaman. Untuk produksi, lindungi dengan
+     backend proxy (REST API), batasi hak akses role Neon, dan hash password
+     di server (bcrypt/argon2).
    ============================================================================ */
 
 /* ============================== KONSTANTA ============================== */
 
-const DB_KEY      = 'testint_db_v1';   // key localStorage "database"
-const SESSION_KEY = 'testint_session'; // key localStorage sesi login
+const SESSION_KEY = 'testint_session'; // key localStorage sesi login (bukan data aplikasi)
 const PHOTO_MAX   = 2 * 1024 * 1024;   // ukuran maks. file foto profil (2 MB)
 const PHOTO_DIM   = 512;               // sisi maks. foto setelah dikompresi (px)
 
-// Base URL REST API (Neon). Contoh: 'https://api.contoh.com/testint'
-// Bila null, aplikasi memakai localStorage.
-const API_BASE = null;
+// ---------- KONFIG NEON ----------
+// Connection string database Neon (disediakan pemilik database).
+const NEON_CONNECTION_STRING =
+  'postgresql://neondb_owner:npg_4izZURADnc1M@ep-billowing-heart-biksiv7s-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require';
+
+// Schema PostgreSQL khusus TEST-INT di database Neon tersebut.
+const DB_SCHEMA = 'testint';
+
+// Sumber driver @neondatabase/serverless (dicoba berurutan; file pertama
+// di-vendor lokal agar aplikasi tetap jalan tanpa CDN).
+const NEON_DRIVER_URLS = [
+  './vendor/neon-serverless.mjs',
+  'https://esm.sh/@neondatabase/serverless?bundle',
+  'https://esm.sh/@neondatabase/serverless',
+];
 
 const ROLE_LABEL = {
   peserta: 'Peserta',
@@ -130,6 +145,7 @@ const ICONS = {
   search: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>',
   camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2Z"/><circle cx="12" cy="13" r="4"/>',
+  db: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>',
 };
 
 function icon(name, size = 18) {
@@ -138,272 +154,469 @@ function icon(name, size = 18) {
     'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + p + '</svg>';
 }
 
-/* ============================== DATABASE (localStorage) ============================== */
+/* ============================== DATABASE (Neon PostgreSQL) ============================== */
 
-const DB = {
-  data: null,
+// DDL idempoten: schema + tabel dibuat otomatis saat pertama terhubung.
+// Satu statement per elemen — driver Neon HTTP memakai prepared statement
+// yang menolak multiple commands dalam satu query.
+const DDL_STATEMENTS = [
+  `CREATE SCHEMA IF NOT EXISTS ${DB_SCHEMA}`,
 
-  load() {
-    try {
-      const raw = localStorage.getItem(DB_KEY);
-      if (raw) this.data = JSON.parse(raw);
-    } catch (e) {
-      this.data = null;
-    }
-    if (!this.data || !Array.isArray(this.data.users)) {
-      this.data = seedData();
-      this.save();
-    }
-  },
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('peserta','pewawancara','superadmin')),
+  name TEXT NOT NULL,
+  email TEXT DEFAULT '',
+  phone TEXT DEFAULT '',
+  address TEXT DEFAULT '',
+  education TEXT DEFAULT '',
+  photo TEXT,
+  biodata_completed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 
-  save() {
-    localStorage.setItem(DB_KEY, JSON.stringify(this.data));
-  },
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.questions (
+  id TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'Umum',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
 
-  table(name) {
-    if (!Array.isArray(this.data[name])) this.data[name] = [];
-    return this.data[name];
-  },
-};
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.assignments (
+  id TEXT PRIMARY KEY,
+  participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  interviewer_id TEXT REFERENCES ${DB_SCHEMA}.users(id) ON DELETE SET NULL,
+  question_ids JSONB NOT NULL DEFAULT '[]',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (participant_id)
+)`,
 
-/* ---------- Data dummy untuk testing ---------- */
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.results (
+  id TEXT PRIMARY KEY,
+  assignment_id TEXT REFERENCES ${DB_SCHEMA}.assignments(id) ON DELETE SET NULL,
+  participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  interviewer_id TEXT REFERENCES ${DB_SCHEMA}.users(id) ON DELETE SET NULL,
+  scores JSONB NOT NULL DEFAULT '{}',
+  total REAL,
+  notes TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'menunggu'
+    CHECK (status IN ('menunggu','lulus','tidak_lulus')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (participant_id)
+)`,
 
-function seedData() {
-  const t = (min) => new Date(Date.now() - min * 60000).toISOString();
+  `CREATE INDEX IF NOT EXISTS ti_users_role ON ${DB_SCHEMA}.users(role)`,
+  `CREATE INDEX IF NOT EXISTS ti_assignments_p ON ${DB_SCHEMA}.assignments(participant_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_results_p ON ${DB_SCHEMA}.results(participant_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_results_status ON ${DB_SCHEMA}.results(status)`,
+];
 
-  const users = [
-    { id: 'u-admin', username: 'admin', password: 'admin123', role: 'superadmin', name: 'Super Admin',
-      email: 'admin@testint.id', phone: '081200000001', address: 'Kantor Pusat TEST-INT, Jakarta',
-      education: 'S2', photo: null, biodata_completed: true, created_at: t(60 * 24 * 30) },
-    { id: 'u-siti', username: 'siti', password: 'siti123', role: 'pewawancara', name: 'Siti Rahmawati',
-      email: 'siti@testint.id', phone: '081200000002', address: 'Jl. Melati No. 12, Bandung',
-      education: 'S1', photo: null, biodata_completed: true, created_at: t(60 * 24 * 20) },
-    { id: 'u-budi', username: 'budi', password: 'budi123', role: 'pewawancara', name: 'Budi Santoso',
-      email: 'budi@testint.id', phone: '081200000003', address: 'Jl. Kenanga No. 8, Surabaya',
-      education: 'S1', photo: null, biodata_completed: true, created_at: t(60 * 24 * 18) },
-    { id: 'u-andi', username: 'andi', password: 'andi123', role: 'peserta', name: 'Andi Pratama',
-      email: 'andi.pratama@mail.com', phone: '081234567890', address: 'Jl. Mawar No. 21, Yogyakarta',
-      education: 'S1', photo: initialsAvatarURI('Andi Pratama', '#194A86'), biodata_completed: true, created_at: t(60 * 24 * 10) },
-    { id: 'u-rina', username: 'rina', password: 'rina123', role: 'peserta', name: 'Rina Wulandari',
-      email: '', phone: '', address: '', education: '', photo: null, biodata_completed: false, created_at: t(60 * 24 * 9) },
-    { id: 'u-dewi', username: 'dewi', password: 'dewi123', role: 'peserta', name: 'Dewi Lestari',
-      email: 'dewi.lestari@mail.com', phone: '081298765432', address: 'Jl. Anggrek No. 5, Semarang',
-      education: 'D3', photo: initialsAvatarURI('Dewi Lestari', '#0E7C5A'), biodata_completed: true, created_at: t(60 * 24 * 8) },
-  ];
+// Tanggal relatif (ISO) untuk data dummy
+const daysAgo = (d, h = 0) =>
+  new Date(Date.now() - d * 86400000 - h * 3600000).toISOString();
 
-  const qDefs = [
-    ['Ceritakan secara singkat tentang diri Anda dan latar belakang Anda.', 'Umum'],
-    ['Mengapa Anda tertarik mengikuti proses seleksi / tes wawancara ini?', 'Motivasi'],
-    ['Jelaskan kelebihan dan kekurangan pribadi Anda beserta cara mengatasinya.', 'Umum'],
-    ['Bagaimana cara Anda menangani konflik atau perbedaan pendapat dalam tim?', 'Kepemimpinan'],
-    ['Deskripsikan proyek atau pekerjaan paling menantang yang pernah Anda selesaikan.', 'Teknis'],
-    ['Bagaimana cara Anda menjelaskan sebuah ide yang kompleks kepada orang yang awam?', 'Komunikasi'],
-    ['Di mana Anda melihat diri Anda lima tahun ke depan?', 'Motivasi'],
-    ['Bagaimana Anda memprioritaskan pekerjaan ketika beberapa deadline berdekatan?', 'Umum'],
-    ['Beri contoh pengalaman Anda memimpin sebuah kelompok mencapai tujuan bersama.', 'Kepemimpinan'],
-    ['Apa yang Anda ketahui tentang posisi yang Anda lamar saat ini?', 'Teknis'],
-  ];
-  const questions = qDefs.map((q, i) => ({
-    id: 'q-' + (i + 1),
-    text: q[0],
-    category: q[1],
-    created_at: t(60 * 24 * 15 - i),
-  }));
+const SEED_USERS = [
+  ['u-admin', 'admin', 'admin123', 'superadmin', 'Super Admin', 'admin@testint.id',
+    '081200000001', 'Kantor Pusat TEST-INT, Jakarta', 'S2', null, true, 30, 0],
+  ['u-siti', 'siti', 'siti123', 'pewawancara', 'Siti Rahmawati', 'siti@testint.id',
+    '081200000002', 'Jl. Melati No. 12, Bandung', 'S1', null, true, 20, 0],
+  ['u-budi', 'budi', 'budi123', 'pewawancara', 'Budi Santoso', 'budi@testint.id',
+    '081200000003', 'Jl. Kenanga No. 8, Surabaya', 'S1', null, true, 18, 0],
+  ['u-andi', 'andi', 'andi123', 'peserta', 'Andi Pratama', 'andi.pratama@mail.com',
+    '081234567890', 'Jl. Mawar No. 21, Yogyakarta', 'S1',
+    initialsAvatarURI('Andi Pratama', '#194A86'), true, 10, 0],
+  ['u-rina', 'rina', 'rina123', 'peserta', 'Rina Wulandari', '',
+    '', '', '', null, false, 9, 0],
+  ['u-dewi', 'dewi', 'dewi123', 'peserta', 'Dewi Lestari', 'dewi.lestari@mail.com',
+    '081298765432', 'Jl. Anggrek No. 5, Semarang', 'D3',
+    initialsAvatarURI('Dewi Lestari', '#0E7C5A'), true, 8, 0],
+];
 
-  const assignments = [
-    { id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
-      question_ids: ['q-1', 'q-2', 'q-4', 'q-7', 'q-10'],
-      created_at: t(60 * 24 * 2), updated_at: t(60 * 24 * 2) },
-    { id: 'a-2', participant_id: 'u-dewi', interviewer_id: 'u-budi',
-      question_ids: ['q-3', 'q-5', 'q-6', 'q-8'],
-      created_at: t(60 * 24 * 1), updated_at: t(60 * 24 * 1) },
-  ];
+const SEED_QUESTIONS = [
+  ['q-1', 'Ceritakan secara singkat tentang diri Anda dan latar belakang Anda.', 'Umum'],
+  ['q-2', 'Mengapa Anda tertarik mengikuti proses seleksi / tes wawancara ini?', 'Motivasi'],
+  ['q-3', 'Jelaskan kelebihan dan kekurangan pribadi Anda beserta cara mengatasinya.', 'Umum'],
+  ['q-4', 'Bagaimana cara Anda menangani konflik atau perbedaan pendapat dalam tim?', 'Kepemimpinan'],
+  ['q-5', 'Deskripsikan proyek atau pekerjaan paling menantang yang pernah Anda selesaikan.', 'Teknis'],
+  ['q-6', 'Bagaimana cara Anda menjelaskan sebuah ide yang kompleks kepada orang yang awam?', 'Komunikasi'],
+  ['q-7', 'Di mana Anda melihat diri Anda lima tahun ke depan?', 'Motivasi'],
+  ['q-8', 'Bagaimana Anda memprioritaskan pekerjaan ketika beberapa deadline berdekatan?', 'Umum'],
+  ['q-9', 'Beri contoh pengalaman Anda memimpin sebuah kelompok mencapai tujuan bersama.', 'Kepemimpinan'],
+  ['q-10', 'Apa yang Anda ketahui tentang posisi yang Anda lamar saat ini?', 'Teknis'],
+];
 
-  const scores = { 'q-1': 85, 'q-2': 80, 'q-4': 75, 'q-7': 88, 'q-10': 78 };
-  const results = [
-    { id: 'r-1', assignment_id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
-      scores,
-      total: avgOf(Object.values(scores)),
-      notes: 'Komunikasi lancar dan percaya diri. Jawaban motivasi sangat baik. Perlu memperdalam pemahaman teknis terkait posisi yang dilamar.',
-      status: 'lulus', created_at: t(60 * 20), updated_at: t(60 * 20) },
-  ];
-
-  return { users, questions, assignments, results };
+// INSERT multi-baris generik; kolom jsonb di-JSON.stringify lalu di-cast ::jsonb
+function multiInsert(table, columns, jsonCols, rows) {
+  const params = [];
+  const tuples = rows.map(row => {
+    const ph = columns.map(col => {
+      const v = typeof row[col] === 'function' ? row[col]() : row[col];
+      params.push(jsonCols.includes(col) ? JSON.stringify(v) : v);
+      return '$' + params.length + (jsonCols.includes(col) ? '::jsonb' : '');
+    });
+    return '(' + ph.join(', ') + ')';
+  });
+  return {
+    text: 'INSERT INTO ' + DB_SCHEMA + '.' + table +
+      ' (' + columns.join(', ') + ') VALUES ' + tuples.join(', ') +
+      ' ON CONFLICT DO NOTHING',
+    params: params,
+  };
 }
 
-/* ============================== API (siap diganti ke Neon) ============================== */
+// Pembentuk baris: samakan tipe kembali dari Postgres dengan bentuk objek UI
+const mapUser = (r) => ({
+  id: r.id, username: r.username, password: r.password, role: r.role,
+  name: r.name, email: r.email || '', phone: r.phone || '',
+  address: r.address || '', education: r.education || '',
+  photo: r.photo || null,
+  biodata_completed: !!r.biodata_completed,
+  created_at: r.created_at, updated_at: r.updated_at,
+});
+const mapQuestion = (r) => ({
+  id: r.id, text: r.text, category: r.category || 'Umum', created_at: r.created_at,
+});
+const mapAssignment = (r) => ({
+  id: r.id, participant_id: r.participant_id, interviewer_id: r.interviewer_id,
+  question_ids: Array.isArray(r.question_ids) ? r.question_ids : [],
+  created_at: r.created_at, updated_at: r.updated_at,
+});
+const mapResult = (r) => ({
+  id: r.id, assignment_id: r.assignment_id,
+  participant_id: r.participant_id, interviewer_id: r.interviewer_id,
+  scores: r.scores || {},
+  total: (r.total == null || r.total === '') ? null : Number(r.total),
+  notes: r.notes || '', status: r.status || 'menunggu',
+  created_at: r.created_at, updated_at: r.updated_at,
+});
+
+const NeonDB = {
+  state: 'disconnected', // disconnected | connecting | ok | error
+  error: null,
+  mode: null,            // 'http' | 'ws'
+  client: null,
+  _listeners: [],
+
+  onStateChange(fn) { this._listeners.push(fn); },
+  _setState(state, error) {
+    this.state = state;
+    this.error = error || null;
+    this._listeners.forEach(fn => { try { fn(state, error); } catch (e) { /* abaikan */ } });
+  },
+
+  // Bentuk kembali dibakukan menjadi { rows: [...] }:
+  // mode HTTP driver Neon mengembalikan array baris langsung,
+  // mode WS (pg Pool) mengembalikan pg Result.
+  _norm(res) {
+    if (Array.isArray(res)) return { rows: res };
+    if (res && Array.isArray(res.rows)) return res;
+    return { rows: [] };
+  },
+
+  async query(text, params = []) {
+    // Guard hanya cek client: ensureSchemaAndSeed() dijalankan saat state
+    // masih 'connecting' (sebelum _setState('ok')) tepat setelah client siap.
+    if (!this.client) {
+      throw new Error('Database belum terhubung.');
+    }
+    try {
+      return this._norm(await this.client.query(text, params));
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      toast('Database error: ' + msg, 'error');
+      throw err;
+    }
+  },
+
+  async connect() {
+    if (this.state === 'ok' || this.state === 'connecting') return;
+    this._setState('connecting');
+
+    // channel_binding tidak didukung driver serverless — buang dari URL
+    const conn = NEON_CONNECTION_STRING.replace(/&?channel_binding=[^&]*/g, '');
+
+    try {
+      // 1) Muat driver (vendor lokal dulu, lalu CDN)
+      let mod = null, loadErr = null;
+      for (const url of NEON_DRIVER_URLS) {
+        try { mod = await import(url); break; } catch (e) { loadErr = e; }
+      }
+      if (!mod) {
+        throw new Error('Driver Neon gagal dimuat: ' +
+          (loadErr && loadErr.message ? loadErr.message : 'tidak ada sumber tersedia'));
+      }
+      // Matikan banner peringatan driver di console browser (cosmetik)
+      if (mod.neonConfig) {
+        try { mod.neonConfig.disableWarningInBrowsers = true; } catch (e) { /* abaikan */ }
+      }
+
+      // 2) Mode HTTP (fetch ke proxy Neon) — tercepat
+      let httpErr = null;
+      try {
+        const httpFn = mod.neon(conn);
+        await httpFn.query('SELECT 1');
+        this.client = httpFn;
+        this.mode = 'http';
+      } catch (e) {
+        httpErr = e;
+      }
+
+      // 3) Fallback: mode WebSocket (protokol pg over wss) — kebal CORS
+      if (!this.client) {
+        try {
+          if (mod.neonConfig && typeof WebSocket !== 'undefined') {
+            mod.neonConfig.webSocketConstructor = WebSocket;
+          }
+          const pool = new mod.Pool({ connectionString: conn, max: 1 });
+          await pool.query('SELECT 1');
+          this.client = pool;
+          this.mode = 'ws';
+        } catch (e) {
+          throw new Error('HTTP: ' + (httpErr && httpErr.message ? httpErr.message : httpErr) +
+            ' | WebSocket: ' + (e && e.message ? e.message : e));
+        }
+      }
+
+      // 4) Pastikan schema + data dummy siap
+      await this.ensureSchemaAndSeed();
+      this._setState('ok');
+    } catch (err) {
+      this.client = null;
+      this.mode = null;
+      this._setState('error', err && err.message ? err.message : String(err));
+      throw err;
+    }
+  },
+
+};
+
+// Idempoten: CREATE IF NOT EXISTS; seed hanya bila tabel users kosong.
+// ID dummy deterministik + ON CONFLICT DO NOTHING → aman dari double-seed.
+NeonDB.ensureSchemaAndSeed = async function () {
+  const T = DB_SCHEMA + '.';
+  for (const stmt of DDL_STATEMENTS) {
+    await this.query(stmt);
+  }
+
+  const n = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'users')).rows[0].n;
+  if (n > 0) return;
+
+  const insUsers = multiInsert('users',
+    ['id', 'username', 'password', 'role', 'name', 'email', 'phone', 'address',
+     'education', 'photo', 'biodata_completed', 'created_at'], [],
+    SEED_USERS.map(u => ({
+      id: u[0], username: u[1], password: u[2], role: u[3], name: u[4],
+      email: u[5], phone: u[6], address: u[7], education: u[8],
+      photo: u[9], biodata_completed: u[10],
+      created_at: daysAgo(u[11], u[12]),
+    })));
+  await this.query(insUsers.text, insUsers.params);
+
+  const insQ = multiInsert('questions', ['id', 'text', 'category', 'created_at'], [],
+    SEED_QUESTIONS.map((x, i) => ({
+      id: x[0], text: x[1], category: x[2],
+      created_at: daysAgo(0, 15 * 24 - (i + 1) * 3),
+    })));
+  await this.query(insQ.text, insQ.params);
+
+  const insA = multiInsert('assignments',
+    ['id', 'participant_id', 'interviewer_id', 'question_ids', 'created_at', 'updated_at'],
+    ['question_ids'],
+    [
+      { id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
+        question_ids: ['q-1', 'q-2', 'q-4', 'q-7', 'q-10'],
+        created_at: daysAgo(2), updated_at: daysAgo(2) },
+      { id: 'a-2', participant_id: 'u-dewi', interviewer_id: 'u-budi',
+        question_ids: ['q-3', 'q-5', 'q-6', 'q-8'],
+        created_at: daysAgo(1), updated_at: daysAgo(1) },
+    ]);
+  await this.query(insA.text, insA.params);
+
+  const scores = { 'q-1': 85, 'q-2': 80, 'q-4': 75, 'q-7': 88, 'q-10': 78 };
+  const insR = multiInsert('results',
+    ['id', 'assignment_id', 'participant_id', 'interviewer_id', 'scores', 'total',
+     'notes', 'status', 'created_at', 'updated_at'],
+    ['scores'],
+    [
+      { id: 'r-1', assignment_id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
+        scores: scores, total: avgOf(Object.values(scores)),
+        notes: 'Komunikasi lancar dan percaya diri. Jawaban motivasi sangat baik. Perlu memperdalam pemahaman teknis terkait posisi yang dilamar.',
+        status: 'lulus', created_at: daysAgo(0, 20), updated_at: daysAgo(0, 20) },
+    ]);
+  await this.query(insR.text, insR.params);
+};
+
+/* ============================== API (query SQL ke Neon) ============================== */
 
 const API = {
-  /* ---------- AUTH ----------
-     Neon: POST /api/login  { username, password } → { user }
-     (verifikasi dilakukan di server: bandingkan dengan password_hash) */
+  /* AUTH: verifikasi kredensial (demo: password polos; produksi → hash di server) */
   async authenticate(username, password) {
-    const users = DB.table('users');
-    const u = users.find(x => x.username.toLowerCase() === String(username).trim().toLowerCase());
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.users WHERE lower(username) = lower($1) LIMIT 1',
+      [String(username).trim()]);
+    const u = res.rows[0] ? mapUser(res.rows[0]) : null;
     if (!u || u.password !== password) {
       throw new Error('Username atau password salah.');
     }
     return u;
   },
 
-  /* ---------- USERS ----------
-     Neon: GET /api/users → SELECT * FROM users */
+  /* USERS */
   async listUsers() {
-    return DB.table('users');
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.users ORDER BY created_at DESC');
+    return res.rows.map(mapUser);
   },
 
-  /* Neon: GET /api/users/:id */
   async getUser(id) {
-    return DB.table('users').find(u => u.id === id) || null;
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.users WHERE id = $1', [id]);
+    return res.rows[0] ? mapUser(res.rows[0]) : null;
   },
 
-  /* Neon: POST /api/users (hash password di server!) */
-  async createUser(payload) {
-    const users = DB.table('users');
-    if (users.some(u => u.username.toLowerCase() === payload.username.trim().toLowerCase())) {
-      throw new Error('Username sudah digunakan.');
+  async createUser(p) {
+    try {
+      const res = await NeonDB.query(
+        'INSERT INTO ' + DB_SCHEMA + '.users ' +
+        '(id, username, password, role, name, email, photo, biodata_completed, created_at, updated_at) ' +
+        'VALUES ($1,$2,$3,$4,$5,$6,NULL,FALSE,NOW(),NOW()) RETURNING *',
+        [uid(), p.username.trim(), p.password, p.role, p.name.trim(), p.email || '']);
+      return mapUser(res.rows[0]);
+    } catch (err) {
+      if (err && err.code === '23505') throw new Error('Username sudah digunakan.');
+      throw err;
     }
-    const user = {
-      id: uid(),
-      username: payload.username.trim(),
-      password: payload.password,
-      role: payload.role,
-      name: payload.name.trim(),
-      email: payload.email || '',
-      phone: '', address: '', education: '',
-      photo: null,
-      biodata_completed: false,
-      created_at: nowISO(),
-      updated_at: nowISO(),
-    };
-    users.push(user);
-    DB.save();
-    return user;
   },
 
-  /* Neon: PUT /api/users/:id */
   async updateUser(id, patch) {
-    const users = DB.table('users');
-    const u = users.find(x => x.id === id);
-    if (!u) throw new Error('Pengguna tidak ditemukan.');
+    const COLS = {
+      name: 'name', username: 'username', email: 'email', phone: 'phone',
+      address: 'address', education: 'education', photo: 'photo',
+      biodata_completed: 'biodata_completed', password: 'password',
+    };
     if (patch.username !== undefined) {
       const uname = String(patch.username).trim();
-      const clash = users.some(x => x.id !== id && x.username.toLowerCase() === uname.toLowerCase());
-      if (clash) throw new Error('Username sudah digunakan.');
+      const clash = await NeonDB.query(
+        'SELECT 1 FROM ' + DB_SCHEMA + '.users WHERE lower(username) = lower($1) AND id <> $2 LIMIT 1',
+        [uname, id]);
+      if (clash.rows.length) throw new Error('Username sudah digunakan.');
       patch = Object.assign({}, patch, { username: uname });
     }
-    Object.assign(u, patch, { updated_at: nowISO() });
-    DB.save();
-    return u;
-  },
+    const keys = Object.keys(patch).filter(k => COLS[k] && patch[k] !== undefined);
+    if (!keys.length) return this.getUser(id);
 
-  /* Neon: DELETE /api/users/:id
-     Pada Neon gunakan ON DELETE CASCADE (lihat schema.sql). */
-  async deleteUser(id) {
-    const d = DB.data;
-    d.users = d.users.filter(u => u.id !== id);
-    d.assignments = d.assignments.filter(a => a.participant_id !== id);
-    d.results = d.results.filter(r => r.participant_id !== id);
-    DB.save();
-  },
-
-  /* ---------- QUESTIONS ----------
-     Neon: GET /api/questions → SELECT * FROM questions ORDER BY created_at */
-  async listQuestions() {
-    return DB.table('questions');
-  },
-
-  /* Neon: POST /api/questions */
-  async createQuestion(payload) {
-    const q = {
-      id: uid(),
-      text: payload.text.trim(),
-      category: payload.category || 'Umum',
-      created_at: nowISO(),
-    };
-    DB.table('questions').push(q);
-    DB.save();
-    return q;
-  },
-
-  /* Neon: PUT /api/questions/:id */
-  async updateQuestion(id, patch) {
-    const q = DB.table('questions').find(x => x.id === id);
-    if (!q) throw new Error('Pertanyaan tidak ditemukan.');
-    Object.assign(q, patch);
-    DB.save();
-    return q;
-  },
-
-  /* Neon: DELETE /api/questions/:id
-     (hapus juga dari assignments.question_ids & results.scores —
-      di Neon tangani via aplikasi atau trigger) */
-  async deleteQuestion(id) {
-    const d = DB.data;
-    d.questions = d.questions.filter(q => q.id !== id);
-    d.assignments.forEach(a => { a.question_ids = a.question_ids.filter(qid => qid !== id); });
-    d.results.forEach(r => {
-      if (r.scores && r.scores[id] !== undefined) delete r.scores[id];
-      r.total = avgOf(Object.values(r.scores || {}));
+    const params = [];
+    const sets = keys.map(k => {
+      let v = patch[k];
+      if (k === 'username') v = String(v).trim();
+      if (k === 'photo') v = v || null;
+      params.push(v);
+      return COLS[k] + ' = $' + params.length;
     });
-    DB.save();
+    params.push(id);
+    const res = await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.users SET ' + sets.join(', ') +
+      ', updated_at = NOW() WHERE id = $' + params.length + ' RETURNING *',
+      params);
+    if (!res.rows[0]) throw new Error('Pengguna tidak ditemukan.');
+    return mapUser(res.rows[0]);
   },
 
-  /* ---------- ASSIGNMENTS ----------
-     Neon: GET /api/assignments → SELECT * FROM assignments */
+  /* Penugasan & hasil peserta ikut terhapus (ON DELETE CASCADE) */
+  async deleteUser(id) {
+    await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.users WHERE id = $1', [id]);
+  },
+
+  /* QUESTIONS */
+  async listQuestions() {
+    const res = await NeonDB.query(
+      'SELECT * FROM ' + DB_SCHEMA + '.questions ORDER BY created_at, id');
+    return res.rows.map(mapQuestion);
+  },
+
+  async createQuestion(p) {
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.questions (id, text, category, created_at) ' +
+      'VALUES ($1,$2,$3,NOW()) RETURNING *',
+      [uid(), p.text.trim(), p.category || 'Umum']);
+    return mapQuestion(res.rows[0]);
+  },
+
+  async updateQuestion(id, patch) {
+    const res = await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.questions SET text = $1, category = $2 WHERE id = $3 RETURNING *',
+      [patch.text, patch.category || 'Umum', id]);
+    if (!res.rows[0]) throw new Error('Pertanyaan tidak ditemukan.');
+    return mapQuestion(res.rows[0]);
+  },
+
+  /* Hapus pertanyaan + bersihkan referensinya di penugasan & hasil */
+  async deleteQuestion(id) {
+    await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.assignments ' +
+      "SET question_ids = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) " +
+      'FROM jsonb_array_elements_text(question_ids) AS x(e) WHERE e <> $1), ' +
+      'updated_at = NOW() ' +
+      'WHERE question_ids @> to_jsonb($1::text)', [id]);
+
+    const res = await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.results SET scores = scores - $1, updated_at = NOW() ' +
+      'WHERE scores ? $1 RETURNING id, scores', [id]);
+    for (const row of res.rows) {
+      const vals = Object.values(row.scores || {}).filter(v => typeof v === 'number');
+      await NeonDB.query(
+        'UPDATE ' + DB_SCHEMA + '.results SET total = $2 WHERE id = $1',
+        [row.id, avgOf(vals)]);
+    }
+
+    await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [id]);
+  },
+
+  /* ASSIGNMENTS (satu baris per peserta → upsert) */
   async listAssignments() {
-    return DB.table('assignments');
+    const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.assignments');
+    return res.rows.map(mapAssignment);
   },
 
-  /* Neon: INSERT ... ON CONFLICT (participant_id) DO UPDATE
-     (assignments memiliki UNIQUE(participant_id) — lihat schema.sql) */
   async saveAssignment({ participant_id, interviewer_id, question_ids }) {
-    const list = DB.table('assignments');
-    let a = list.find(x => x.participant_id === participant_id);
-    if (a) {
-      a.interviewer_id = interviewer_id;
-      a.question_ids = question_ids;
-      a.updated_at = nowISO();
-    } else {
-      a = { id: uid(), participant_id, interviewer_id, question_ids,
-            created_at: nowISO(), updated_at: nowISO() };
-      list.push(a);
-    }
-    DB.save();
-    return a;
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.assignments ' +
+      '(id, participant_id, interviewer_id, question_ids, created_at, updated_at) ' +
+      'VALUES ($1,$2,$3,$4::jsonb,NOW(),NOW()) ' +
+      'ON CONFLICT (participant_id) DO UPDATE SET ' +
+      'interviewer_id = EXCLUDED.interviewer_id, question_ids = EXCLUDED.question_ids, ' +
+      'updated_at = NOW() RETURNING *',
+      [uid(), participant_id, interviewer_id, JSON.stringify(question_ids)]);
+    return mapAssignment(res.rows[0]);
   },
 
-  /* ---------- RESULTS ----------
-     Neon: GET /api/results → SELECT * FROM results */
+  /* RESULTS (satu baris per peserta → upsert) */
   async listResults() {
-    return DB.table('results');
+    const res = await NeonDB.query('SELECT * FROM ' + DB_SCHEMA + '.results');
+    return res.rows.map(mapResult);
   },
 
-  /* Neon: INSERT ... ON CONFLICT (participant_id) DO UPDATE */
   async saveResult({ participant_id, interviewer_id, assignment_id, scores, total, notes, status }) {
-    const list = DB.table('results');
-    let r = list.find(x => x.participant_id === participant_id);
-    if (r) {
-      Object.assign(r, {
-        interviewer_id, assignment_id, scores, total,
-        notes: notes || '', status,
-        updated_at: nowISO(),
-      });
-    } else {
-      r = { id: uid(), assignment_id, participant_id, interviewer_id,
-            scores, total, notes: notes || '', status,
-            created_at: nowISO(), updated_at: nowISO() };
-      list.push(r);
-    }
-    DB.save();
-    return r;
+    const res = await NeonDB.query(
+      'INSERT INTO ' + DB_SCHEMA + '.results ' +
+      '(id, assignment_id, participant_id, interviewer_id, scores, total, notes, status, created_at, updated_at) ' +
+      'VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,NOW(),NOW()) ' +
+      'ON CONFLICT (participant_id) DO UPDATE SET ' +
+      'assignment_id = EXCLUDED.assignment_id, interviewer_id = EXCLUDED.interviewer_id, ' +
+      'scores = EXCLUDED.scores, total = EXCLUDED.total, notes = EXCLUDED.notes, ' +
+      'status = EXCLUDED.status, updated_at = NOW() RETURNING *',
+      [uid(), assignment_id || null, participant_id, interviewer_id,
+       JSON.stringify(scores || {}), total, notes || '', status]);
+    return mapResult(res.rows[0]);
   },
 
-  /* Neon: DELETE /api/results/:id */
   async deleteResult(id) {
-    const d = DB.data;
-    d.results = d.results.filter(r => r.id !== id);
-    DB.save();
+    await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.results WHERE id = $1', [id]);
   },
 };
 
@@ -508,11 +721,39 @@ const NAV = {
   ],
 };
 
+/* ---------- Chip status koneksi Neon di topbar ---------- */
+
+function connChipHTML() {
+  const map = {
+    ok: ['conn-ok', 'Neon', 'Terhubung ke database Neon'],
+    connecting: ['conn-wait', 'Neon…', 'Menyambungkan ke database Neon'],
+    error: ['conn-err', 'Neon ✕', 'Koneksi database Neon gagal'],
+    disconnected: ['conn-wait', 'Neon?', 'Database belum terhubung'],
+  };
+  const m = map[NeonDB.state] || map.disconnected;
+  return '<span id="conn-chip" class="conn-chip ' + m[0] + '" title="' + esc(m[2]) + '">' +
+    '<span class="conn-dot"></span>' + m[1] + '</span>';
+}
+
+let __connChipWired = false;
+function wireConnChip() {
+  if (__connChipWired) return;
+  __connChipWired = true;
+  NeonDB.onStateChange(() => {
+    const chip = $('#conn-chip');
+    if (!chip) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = connChipHTML();
+    chip.replaceWith(tmp.firstChild);
+  });
+}
+
 function buildShell() {
   const user = state.user;
   $('#topbar').innerHTML =
     '<div class="brand"><span class="brand-logo" data-logo></span><span class="brand-name">TEST-INT</span></div>' +
     '<div class="topbar-right">' +
+      connChipHTML() +
       '<div class="user-chip">' + avatarHTML(user, 38) +
         '<div class="user-chip-txt"><span class="uc-name">' + esc(user.name) + '</span>' +
         '<span class="uc-role">' + esc(ROLE_LABEL[user.role]) + '</span></div></div>' +
@@ -577,6 +818,11 @@ async function renderView() {
 function enterApp(user) {
   state.user = user;
   state.view = 'dashboard';
+  // Batalikan timer splash → login agar tidak menimpa dashboard yang baru masuk
+  if (typeof __splashTimer !== 'undefined' && __splashTimer) {
+    clearTimeout(__splashTimer);
+    __splashTimer = null;
+  }
   hide($('#splash'));
   hide($('#view-login'));
   buildShell();
@@ -1196,7 +1442,7 @@ async function adminDashboard(c, title) {
   const nAdmin = users.filter(u => u.role === 'superadmin').length;
   const lulus = results.filter(r => r.status === 'lulus').length;
   const final = results.filter(r => r.status !== 'menunggu').length;
-  const passRate = final.length ? Math.round((lulus / final.length) * 100) + '%' : '-';
+  const passRate = final ? Math.round((lulus / final) * 100) + '%' : '-';
 
   const recent = results.slice().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at)).slice(0, 5);
   const rows = recent.map(r => {
@@ -1839,27 +2085,74 @@ function toast(msg, type) {
   }, 3200);
 }
 
+/* ---------- Status koneksi pada splash ---------- */
+
+let __splashTimer = null; // timer transisi splash → login (dibatalkan bila user sempat login)
+
+function splashStatus(msg) {
+  let el = $('#splash-status');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'splash-status';
+    el.className = 'splash-status';
+    $('.splash-inner').appendChild(el);
+  }
+  el.textContent = msg;
+  el.classList.remove('splash-status-err');
+  const btn = $('#splash-retry');
+  if (btn) btn.remove();
+}
+
+function splashError(msg) {
+  splashStatus('Gagal terhubung ke Neon: ' + msg);
+  $('#splash-status').classList.add('splash-status-err');
+  if (!$('#splash-retry')) {
+    const b = document.createElement('button');
+    b.id = 'splash-retry';
+    b.className = 'btn btn-success';
+    b.textContent = 'Coba Lagi';
+    b.addEventListener('click', init);
+    $('.splash-inner').appendChild(b);
+  }
+}
+
 /* ============================== INISIALISASI ============================== */
 
 async function init() {
+  const t0 = Date.now();
+
   // Suntikkan logo ke elemen [data-logo]
   $$('[data-logo]').forEach(el => { el.innerHTML = logoSVG(); });
 
-  DB.load();
   bindLoginForm();
+  wireConnChip();
+
+  // Splash menampilkan progres koneksi ke database Neon
+  show($('#splash'));
+  splashStatus('Menghubungkan ke database Neon...');
+
+  try {
+    await NeonDB.connect();
+  } catch (err) {
+    splashError(err && err.message ? err.message : String(err));
+    return; // splash + tombol Coba Lagi tetap tampil
+  }
 
   const user = await restoreSession();
   if (user) {
-    // Sudah punya sesi → langsung ke dashboard (tanpa splash & login)
+    // Sudah punya sesi → langsung ke dashboard (tanpa halaman login)
     enterApp(user);
     return;
   }
 
-  // Pertama kali membuka aplikasi → landing page 3 detik, lalu login
-  show($('#splash'));
-  setTimeout(() => {
+  // Pertama kali membuka aplikasi → landing page total 3 detik, lalu login.
+  // Timer dibatalkan otomatis bila pengguna sempat login lebih dulu.
+  splashStatus('Terhubung ke Neon. Memuat halaman login...');
+  const wait = Math.max(0, 3000 - (Date.now() - t0));
+  __splashTimer = setTimeout(() => {
+    __splashTimer = null;
     showLogin();
-  }, 3000);
+  }, wait);
 }
 
 document.addEventListener('DOMContentLoaded', init);
