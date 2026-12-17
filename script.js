@@ -3175,7 +3175,7 @@ async function init() {
 
   // Splash menampilkan progres koneksi ke database Neon
   show($('#splash'));
-  splashStatus('Menghubungkan ke database Neon...');
+  splashStatus('Menghubungkan ke sistem...');
 
   try {
     await NeonDB.connect();
@@ -3193,7 +3193,7 @@ async function init() {
 
   // Pertama kali membuka aplikasi → landing page total 3 detik, lalu login.
   // Timer dibatalkan otomatis bila pengguna sempat login lebih dulu.
-  splashStatus('Terhubung ke Neon. Memuat halaman login...');
+  splashStatus('inovasi test-int oleh mukminnasri. Memuat halaman login...');
   const wait = Math.max(0, 3000 - (Date.now() - t0));
   __splashTimer = setTimeout(() => {
     __splashTimer = null;
