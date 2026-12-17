@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TEST-INT — Sistem Tes Wawancara</title>
+  <meta name="description" content="TEST-INT: aplikasi sistem tes wawancara multi-user (peserta, pewawancara, superadmin).">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96'%3E%3Crect width='96' height='96' rx='22' fill='%230B2447'/%3E%3Crect x='28' y='20' width='40' height='56' rx='8' fill='%23FFFFFF'/%3E%3Crect x='38' y='14' width='20' height='12' rx='5' fill='%23F59E0B'/%3E%3Cpath d='M37 45l7 7 15-15' fill='none' stroke='%2310B981' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- ================= LANDING / SPLASH (tampil 3 detik) ================= -->
+  <div id="splash" class="splash">
+    <div class="splash-inner">
+      <div class="splash-logo" data-logo></div>
+      <h1 class="splash-title">TEST-INT</h1>
+      <p class="splash-tagline">Sistem Tes Wawancara Terstruktur</p>
+      <div class="splash-bar"><span></span></div>
+      <p class="splash-foot">Peserta &nbsp;·&nbsp; Pewawancara &nbsp;·&nbsp; Superadmin</p>
+    </div>
+  </div>
+
+  <!-- ================= HALAMAN LOGIN ================= -->
+  <div id="view-login" class="login-page hidden">
+    <div class="login-card">
+      <div class="login-logo" data-logo></div>
+      <h1 class="login-title">Selamat Datang</h1>
+      <p class="login-sub">Masuk untuk melanjutkan ke dashboard Anda</p>
+
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input id="login-username" type="text" autocomplete="username" placeholder="Masukkan username">
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <div class="pw-wrap">
+            <input id="login-password" type="password" autocomplete="current-password" placeholder="Masukkan password">
+            <button type="button" id="toggle-pw" class="pw-toggle" aria-label="Tampilkan / sembunyikan password">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="login-error" class="login-error hidden" role="alert"></div>
+        <button type="submit" class="btn btn-primary btn-block">Masuk</button>
+      </form>
+
+      <div class="demo-box">
+        <p class="demo-title">Akun demo — klik untuk mengisi otomatis</p>
+        <div class="demo-list">
+          <button type="button" class="demo-item" data-u="admin" data-p="admin123">
+            <span class="badge badge-navy">Superadmin</span><code>admin / admin123</code>
+          </button>
+          <button type="button" class="demo-item" data-u="siti" data-p="siti123">
+            <span class="badge badge-orange">Pewawancara</span><code>siti / siti123</code>
+          </button>
+          <button type="button" class="demo-item" data-u="andi" data-p="andi123">
+            <span class="badge badge-blue">Peserta</span><code>andi / andi123</code>
+          </button>
+          <button type="button" class="demo-item" data-u="rina" data-p="rina123">
+            <span class="badge badge-blue">Peserta</span><code>rina / rina123</code>
+          </button>
+        </div>
+      </div>
+    </div>
+    <p class="login-foot">© 2026 TEST-INT — Sistem Tes Wawancara</p>
+  </div>
+
+  <!-- ================= APLIKASI (DASHBOARD) ================= -->
+  <div id="view-app" class="hidden">
+    <header id="topbar" class="topbar"></header>
+    <div class="app-body">
+      <aside id="sidebar" class="sidebar" aria-label="Menu navigasi"></aside>
+      <main id="content" class="content"></main>
+    </div>
+  </div>
+
+  <!-- Modal & toast -->
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="script.js"></script>
+</body>
+</html>
