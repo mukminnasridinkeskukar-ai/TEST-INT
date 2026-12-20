@@ -127,6 +127,55 @@ CREATE TABLE IF NOT EXISTS testint.applicant_unit_assignments (
 );
 
 -- ---------------------------------------------------------------------------
+-- Tabel: applicant_profiles — profil pelamar (biodata lengkap + pasfoto 4×6).
+-- Diisi & dikelola Superadmin melalui menu "Profil Pelamar"; Pewawancara hanya
+-- melihat profil pelamar pada unit formasi penugasan aktifnya (dibatasi di
+-- lapisan API/SQL, bukan hanya UI). SATU profil per pelamar (UNIQUE
+-- applicant_id) dan SELALU terhubung ke akun pelamar (users.id) yang sama
+-- dengan modul wawancara, sehingga data profil tidak pernah terpisah dari data
+-- wawancara. Unit penempatan TIDAK diduplikasi di sini — selalu dibaca
+-- langsung dari applicant_unit_assignments saat query (perubahan distribusi
+-- otomatis ikut tampil pada profil). Foto tersimpan sebagai data URL (pola
+-- yang sama dengan kolom users.photo; rasio pasfoto 4×6 cm dipotong otomatis
+-- di browser). Hapus akun pelamar → profil ikut terhapus (ON DELETE CASCADE).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS testint.applicant_profiles (
+  id                  TEXT PRIMARY KEY,
+  applicant_id        TEXT NOT NULL UNIQUE REFERENCES testint.users(id) ON DELETE CASCADE,
+  full_name           TEXT DEFAULT '',
+  gelar               TEXT DEFAULT '',
+  nik                 TEXT DEFAULT '',
+  tempat_lahir        TEXT DEFAULT '',
+  tanggal_lahir       TEXT DEFAULT '',
+  jenis_kelamin       TEXT DEFAULT '',
+  agama               TEXT DEFAULT '',
+  status_perkawinan   TEXT DEFAULT '',
+  alamat              TEXT DEFAULT '',
+  no_hp               TEXT DEFAULT '',
+  email               TEXT DEFAULT '',
+  photo               TEXT,               -- data URL pasfoto (rasio 2:3, dikompresi di browser)
+  pendidikan_terakhir TEXT DEFAULT '',
+  institusi           TEXT DEFAULT '',
+  program_studi       TEXT DEFAULT '',
+  tahun_lulus         TEXT DEFAULT '',
+  ipk                 TEXT DEFAULT '',
+  jenis_tenaga        TEXT DEFAULT '',
+  profesi             TEXT DEFAULT '',
+  nomor_str           TEXT DEFAULT '',
+  str_berlaku         TEXT DEFAULT '',
+  pengalaman_kerja    TEXT DEFAULT '',
+  pelatihan_sertifikasi TEXT DEFAULT '',
+  kompetensi          TEXT DEFAULT '',
+  no_registrasi       TEXT DEFAULT '',
+  kode_formasi        TEXT DEFAULT '',
+  nama_formasi        TEXT DEFAULT '',
+  info_tambahan       TEXT DEFAULT '',
+  created_by          TEXT REFERENCES testint.users(id) ON DELETE SET NULL,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ---------------------------------------------------------------------------
 -- Tabel: audit_log — catatan aktivitas penting (pengguna, aksi, waktu,
 -- data yang berubah dalam kolom details JSONB).
 -- ---------------------------------------------------------------------------
@@ -171,6 +220,8 @@ CREATE INDEX IF NOT EXISTS ti_eua_examiner    ON testint.examiner_unit_assignmen
 CREATE INDEX IF NOT EXISTS ti_eua_unit        ON testint.examiner_unit_assignments(unit_id);
 CREATE INDEX IF NOT EXISTS ti_aua_applicant   ON testint.applicant_unit_assignments(applicant_id);
 CREATE INDEX IF NOT EXISTS ti_aua_unit        ON testint.applicant_unit_assignments(unit_id);
+CREATE INDEX IF NOT EXISTS ti_aprof_applicant ON testint.applicant_profiles(applicant_id);
+CREATE INDEX IF NOT EXISTS ti_aprof_formasi   ON testint.applicant_profiles(kode_formasi);
 CREATE INDEX IF NOT EXISTS ti_audit_time      ON testint.audit_log(created_at DESC);
 
 -- ---------------------------------------------------------------------------
@@ -194,5 +245,10 @@ CREATE INDEX IF NOT EXISTS ti_audit_time      ON testint.audit_log(created_at DE
 --   akses pewawancara          → setiap query pelamar pewawancara di-filter
 --                                lewat JOIN examiner_unit_assignments (aktif)
 --                                × applicant_unit_assignments di dalam SQL
+--   profil pelamar (baru)      → SELECT applicant_profiles + JOIN users +
+--                                applicant_unit_assignments (pewawancara hanya
+--                                unit aktifnya); INSERT ... ON CONFLICT
+--                                (applicant_id) DO UPDATE (upsert, tanpa
+--                                duplikasi); DELETE hanya Superadmin
 -- ---------------------------------------------------------------------------
 -- ---------------------------------------------------------------------------

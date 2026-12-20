@@ -17,7 +17,7 @@ hanya menyimpan sesi login di `localStorage`.
 | `style.css` | Seluruh styling (navy + putih + aksen hijau/oranye, responsif) |
 | `script.js` | Seluruh logika: modul `NeonDB` (koneksi + skema otomatis), `API` berbasis SQL, auth, router, semua view |
 | `vendor/neon-serverless.mjs` | Driver resmi `@neondatabase/serverless` (bundle ESM, di-vendor agar tidak bergantung CDN) |
-| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `assignments`, `results`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
+| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `assignments`, `results`, `units`, `examiner_unit_assignments`, `applicant_unit_assignments`, `applicant_profiles`, `audit_log`, `sessions`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
 | `README.md` | Dokumen ini |
 
 ## Cara Menjalankan (Lokal)
@@ -98,16 +98,68 @@ mode offline, agar data selalu konsisten dengan Neon.
   (satu-satunya upload adalah foto profil, sesuai kebutuhan biodata).
 - **Pewawancara** — Dashboard statistik; **Peserta Tes** (data peserta +
   centang soal yang diujikan beserta **jadwal wawancara** opsional → tersimpan
-  sebagai *assignment* di Neon); **Daftar Pertanyaan** master (read-only);
+  sebagai *assignment* di Neon); **Profil Pelamar** (read-only: kartu profil
+  pasfoto 4×6 + popup biodata lengkap, hanya pelamar pada unit formasi
+  penugasan aktifnya); **Daftar Pertanyaan** master (read-only);
   **Hasil Uji** (nilai per soal 0–100, total otomatis, catatan, status
   Lulus/Tidak Lulus/Menunggu). Tidak ada tombol Download/Upload/Print di
   halaman pewawancara.
 - **Superadmin** — Dashboard statistik; CRUD penuh **Pengguna** (semua role,
   proteksi hapus diri sendiri & superadmin terakhir), CRUD **Pertanyaan**,
   **Pengaturan Pewawancara** (penugasan per unit formasi), **Distribusi
-  Pelamar** (penempatan individual & massal per unit formasi), **Data
-  Peserta** (foto profil tampil penuh), **Hasil Wawancara** (detail & hapus),
-  dan **Ekspor Data** (JSON backup + CSV users/questions/results).
+  Pelamar** (penempatan individual & massal per unit formasi), **Profil
+  Pelamar** (tambah/edit/hapus profil, unggah & ganti pasfoto 4×6, pratinjau
+  sebelum simpan, pencarian & filter), **Data Peserta** (foto profil tampil
+  penuh), **Hasil Wawancara** (detail & hapus), dan **Ekspor Data** (JSON
+  backup + CSV users/questions/results).
+
+## Menu Profil Pelamar (Pewawancara & Superadmin)
+
+Menu baru **Profil Pelamar** untuk pengelolaan biodata lengkap pelamar
+(pasfoto rasio 4×6 cm, identitas, pendidikan, profesi/STR, formasi).
+
+### Hak akses
+
+- **Superadmin** — kelola penuh: tambah, edit, hapus (dengan konfirmasi),
+  unggah/ganti/hapus foto, pratinjau profil sebelum menyimpan.
+- **Pewawancara** — hanya melihat (read-only), dan hanya profil pelamar pada
+  **unit formasi penugasan aktifnya** — pembatasan diterapkan **di dalam SQL**
+  (JOIN `examiner_unit_assignments` aktif × `applicant_unit_assignments`),
+  sehingga aman terhadap manipulasi browser/URL. Perubahan penugasan oleh
+  Superadmin langsung mengubah daftar profil yang dapat diakses.
+- **Peserta** — menu tidak tampil dan seluruh endpoint profil menolak aksesnya.
+- Foto & data profil hanya berpindah melalui API yang memvalidasi sesi +
+  role + penugasan pada setiap permintaan; tidak ada endpoint publik dan tidak
+  ada data profil yang disimpan di `localStorage`.
+
+### Relasi data (tanpa duplikasi)
+
+- Tabel `testint.applicant_profiles` — satu baris per pelamar
+  (`UNIQUE(applicant_id)`, `ON DELETE CASCADE` ke `users`). Profil **wajib**
+  terhubung ke akun pelamar (data pendaftaran) yang sama dengan modul
+  wawancara, sehingga tidak ada daftar pelamar terpisah.
+- Unit penempatan **tidak disalin** ke profil — selalu dibaca langsung dari
+  `applicant_unit_assignments`, sehingga perubahan di menu *Distribusi
+  Pelamar* otomatis tampil di profil dan otomatis mengubah akses pewawancara.
+- Pasfoto (rasio 2:3, crop otomatis dengan bias ke atas agar wajah tidak
+  terpotong, kompresi JPEG ≤ 600px) tersimpan sebagai data URL di kolom
+  `photo` — pola yang sama dengan foto profil akun — dan tetap tampil setelah
+  logout/login/refresh. Bila Superadmin belum mengunggah pasfoto, kartu
+  memakai foto biodata akun pelamar; bila keduanya kosong, tampil placeholder.
+
+### Fitur tampilan
+
+- **Daftar kartu** responsif: foto pasfoto, nama + gelar, profesi, formasi
+  yang dilamar, unit penempatan.
+- **Pencarian**: nama, NIK, profesi, kode formasi, unit penempatan.
+- **Filter**: profesi, formasi, unit penempatan (opsi dibangun dari data nyata).
+- **Popup detail**: foto besar rasio 4:6 + biodata terstruktur dalam 4 kelompok
+  (A. Identitas & Biodata, B. Pendidikan, C. Informasi Profesi, D. Pendaftaran
+  & Penempatan); ditutup via tombol, klik area luar, atau Esc; pada ponsel
+  tampil hampir penuh layar dengan area scroll.
+- **Form Superadmin**: pemilihan akun pelamar yang belum punya profil,
+  unggah/ganti/hapus foto, pratinjau sebelum simpan, validasi NIK (16 digit),
+  email, no. HP, tahun lulus, dan IPK.
 
 ## Pengaturan Pewawancara & Distribusi Pelamar (per Unit Formasi)
 
