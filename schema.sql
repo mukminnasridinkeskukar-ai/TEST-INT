@@ -252,3 +252,152 @@ CREATE INDEX IF NOT EXISTS ti_audit_time      ON testint.audit_log(created_at DE
 --                                duplikasi); DELETE hanya Superadmin
 -- ---------------------------------------------------------------------------
 -- ---------------------------------------------------------------------------
+
+-- ===========================================================================
+-- TAMBAHAN PENILAIAN WAWANCARA MULTI-PEWAWANCARA (pembaruan modul penilaian)
+-- ---------------------------------------------------------------------------
+-- Struktur lengkap juga dibuat OTOMATIS oleh aplikasi (script.js →
+-- DDL_STATEMENTS) dan oleh migrations/001_penilaian_multi_pewawancara.sql.
+-- Kebijakan Row Level Security: migrations/002_rls_policies.sql.
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- Tabel: question_categories — master kategori pertanyaan wawancara.
+-- Seed bawaan: 15 kategori (KAT-01 s.d. KAT-15). Urutan tampil & status
+-- aktif/nonaktif dikendalikan Superadmin pada menu Kelola Pertanyaan.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS testint.question_categories (
+  id            TEXT PRIMARY KEY,
+  code          TEXT NOT NULL UNIQUE,          -- KAT-01 .. KAT-nn
+  name          TEXT NOT NULL UNIQUE,
+  description   TEXT NOT NULL DEFAULT '',      -- deskripsi / tujuan penilaian
+  display_order INTEGER NOT NULL DEFAULT 0,
+  is_active     BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ---------------------------------------------------------------------------
+-- Perluasan tabel questions (yang sudah ada) — tanpa duplikasi tabel:
+-- ---------------------------------------------------------------------------
+-- ALTER TABLE testint.questions
+--   ADD COLUMN IF NOT EXISTS category_id TEXT,          -- FK ke question_categories
+--   ADD COLUMN IF NOT EXISTS code TEXT,                 -- kode pertanyaan (Q-0001..)
+--   ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',  -- indikator jawaban
+--   ADD COLUMN IF NOT EXISTS weight NUMERIC(6,2) NOT NULL DEFAULT 1,
+--   ADD COLUMN IF NOT EXISTS min_score INTEGER NOT NULL DEFAULT 0,
+--   ADD COLUMN IF NOT EXISTS max_score INTEGER NOT NULL DEFAULT 100,
+--   ADD COLUMN IF NOT EXISTS display_order INTEGER NOT NULL DEFAULT 0,
+--   ADD COLUMN IF NOT EXISTS target_professions TEXT[] NOT NULL DEFAULT '{}', -- '{}' = semua profesi
+--   ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE,
+--   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+-- Constraint: tiq_code_unique (kode unik), tiq_category_fk (RESTRICT — kategori
+-- hanya dapat dihapus bila kosong), tiq_weight_ck (bobot >= 0),
+-- tiq_range_ck (max_score >= min_score).
+-- Kolom lama `category` (nama kategori) tetap dipelihara agar seluruh fitur
+-- lama yang menampilkan label kategori tetap berjalan.
+
+-- ---------------------------------------------------------------------------
+-- Tabel: interviewer_panel — penugasan maksimal 3 pewawancara per pelamar.
+-- Batas dijaga pula oleh trigger trg_panel_max3 di level DATABASE.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS testint.interviewer_panel (
+  id           TEXT PRIMARY KEY,
+  applicant_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  examiner_id  TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  assigned_by  TEXT REFERENCES testint.users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (applicant_id, examiner_id)
+);
+
+CREATE OR REPLACE FUNCTION testint.fn_panel_max3() RETURNS trigger AS $panel$
+BEGIN
+  IF NEW.applicant_id IS NULL OR NEW.examiner_id IS NULL THEN
+    RAISE EXCEPTION 'Panel pewawancara wajib mengisi applicant_id dan examiner_id.';
+  END IF;
+  IF (SELECT count(*)::int FROM testint.interviewer_panel
+      WHERE applicant_id = NEW.applicant_id) >= 3
+     AND NOT EXISTS (SELECT 1 FROM testint.interviewer_panel
+                     WHERE applicant_id = NEW.applicant_id
+                       AND examiner_id  = NEW.examiner_id) THEN
+    RAISE EXCEPTION 'Satu pelamar maksimal ditugaskan kepada 3 pewawancara.';
+  END IF;
+  RETURN NEW;
+END $panel$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_panel_max3 ON testint.interviewer_panel;
+CREATE TRIGGER trg_panel_max3
+  BEFORE INSERT OR UPDATE OF applicant_id, examiner_id
+  ON testint.interviewer_panel
+  FOR EACH ROW EXECUTE FUNCTION testint.fn_panel_max3();
+
+-- ---------------------------------------------------------------------------
+-- Tabel: interview_sessions — satu sesi penilaian per (pelamar × pewawancara).
+-- Data ketiga pewawancara tersimpan terpisah (UNIQUE pasangan) dan tidak
+-- saling menimpa. Status final mengunci penilaian; pembukaan kembali hanya
+-- oleh Superadmin dengan alasan (tercatat pada kolom reopened_*).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS testint.interview_sessions (
+  id             TEXT PRIMARY KEY,
+  applicant_id   TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  examiner_id    TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  status         TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','final')),
+  notes          TEXT NOT NULL DEFAULT '',           -- catatan/rekomendasi umum
+  recommendation TEXT CHECK (recommendation IS NULL OR recommendation IN ('lulus','tidak_lulus')),
+  total_score    NUMERIC(6,2),                       -- nilai akhir pewawancara
+  weight_sum     NUMERIC(9,2),                       -- jumlah bobot saat final
+  finalized_at   TIMESTAMPTZ,
+  reopened_by    TEXT REFERENCES testint.users(id) ON DELETE SET NULL,
+  reopened_at    TIMESTAMPTZ,
+  reopen_reason  TEXT NOT NULL DEFAULT '',
+  reopen_count   INTEGER NOT NULL DEFAULT 0,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (applicant_id, examiner_id)
+);
+
+-- ---------------------------------------------------------------------------
+-- Tabel: interview_scores — nilai per (pelamar × pewawancara × pertanyaan).
+-- UNIQUE(applicant_id, examiner_id, question_id) menjamin refresh/login ulang
+-- tidak menduplikasi data (upsert ON CONFLICT). Skor wajib berada dalam rentang
+-- min_score..max_score pertanyaan (divalidasi API sebelum ditulis).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS testint.interview_scores (
+  id           TEXT PRIMARY KEY,
+  session_id   TEXT REFERENCES testint.interview_sessions(id) ON DELETE CASCADE,
+  applicant_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  examiner_id  TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
+  question_id  TEXT NOT NULL REFERENCES testint.questions(id) ON DELETE CASCADE,
+  score        NUMERIC(6,2) NOT NULL,
+  note         TEXT NOT NULL DEFAULT '',
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (applicant_id, examiner_id, question_id)
+);
+
+-- ---------------------------------------------------------------------------
+-- Rumus penilaian (dihitung aplikasi saat finalisasi):
+--   Nilai akhir pewawancara = Σ(nilai pertanyaan × bobot) / Σ(bobot)
+--   (bobot seluruhnya 1 → sama dengan rata-rata nilai pertanyaan)
+--   Total nilai wawancara    = P1 + P2 + P3        (ditetapkan saat 3/3 final)
+--   Rata-rata wawancara      = Total / 3
+-- Hasil gabungan ditulis otomatis ke tabel testint.results (id 'ir-<applicant>')
+-- agar alur lama (Hasil Wawancara peserta, Data Peserta, status pelaksanaan)
+-- tetap berfungsi tanpa duplikasi data. Pewawancara yang belum final TIDAK
+-- dianggap 0 — status rekap menjadi "Belum Lengkap".
+--
+-- Pemetaan operasi UI → SQL (modul baru):
+--   kelola kategori            → INSERT/UPDATE/DELETE question_categories
+--   kelola pertanyaan          → INSERT/UPDATE/DELETE questions (kolom baru)
+--   panel pewawancara          → INSERT/DELETE interviewer_panel (trigger max-3)
+--   simpan sementara           → upsert interview_sessions (draft) +
+--                                upsert interview_scores ON CONFLICT
+--   finalisasi                 → status='final', total_score dihitung, lalu
+--                                sinkronisasi hasil gabungan ke results
+--   buka kembali               → UPDATE interview_sessions (draft) + alasan
+--   rekapitulasi               → JOIN panel × sessions × users (Superadmin)
+--   pembatasan pewawancara     → setiap query penilaian memfilter
+--                                examiner_id = sesi aktif + keanggotaan panel
+--                                + penugasan unit aktif (di dalam SQL)
+-- ---------------------------------------------------------------------------

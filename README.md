@@ -17,7 +17,9 @@ hanya menyimpan sesi login di `localStorage`.
 | `style.css` | Seluruh styling (navy + putih + aksen hijau/oranye, responsif) |
 | `script.js` | Seluruh logika: modul `NeonDB` (koneksi + skema otomatis), `API` berbasis SQL, auth, router, semua view |
 | `vendor/neon-serverless.mjs` | Driver resmi `@neondatabase/serverless` (bundle ESM, di-vendor agar tidak bergantung CDN) |
-| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `assignments`, `results`, `units`, `examiner_unit_assignments`, `applicant_unit_assignments`, `applicant_profiles`, `audit_log`, `sessions`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
+| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `question_categories`, `assignments`, `results`, `interviewer_panel`, `interview_sessions`, `interview_scores`, `units`, `examiner_unit_assignments`, `applicant_unit_assignments`, `applicant_profiles`, `audit_log`, `sessions`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
+| `migrations/001_penilaian_multi_pewawancara.sql` | Migrasi database modul penilaian multi-pewawancara + master kategori/pertanyaan (idempoten, aman dijalankan berulang) |
+| `migrations/002_rls_policies.sql` | Kebijakan Row Level Security pada tabel penilaian (lapisan pertahanan kedua) |
 | `README.md` | Dokumen ini |
 
 ## Cara Menjalankan (Lokal)
@@ -224,6 +226,72 @@ tidak dapat dipalsukan dengan mengedit localStorage; logout menghapus sesi.
 - Foto profil disimpan sebagai data URL (kolom `photo` TEXT) — praktis untuk
   demo; untuk produksi sebaiknya disimpan di object storage dan database hanya
   menyimpan URL-nya.
+
+## Penilaian Wawancara Multi-Pewawancara (modul utama)
+
+Setiap pelamar dinilai secara **independen oleh maksimal 3 pewawancara**. Data
+penilaian ketiga pewawancara tersimpan terpisah dan tidak saling terlihat.
+
+### Alur singkat
+
+1. **Superadmin** menetapkan panel melalui menu **Panel Wawancara**: pilih
+   maksimal 3 pewawancara untuk setiap pelamar (batas dijaga trigger database
+   `trg_panel_max3`; pewawancara juga wajib memiliki penugasan unit aktif).
+2. Setiap **pewawancara** membuka menu **Penilaian Wawancara**: hanya pelamar
+   yang ditugaskan kepadanya yang tampil. Form menampilkan seluruh pertanyaan
+   aktif dikelompokkan per kategori, lengkap dengan indikator, bobot, rentang
+   skor, kolom nilai, dan kolom catatan per pertanyaan.
+3. Tombol **Simpan Sementara** (plus autosave berkala) menyimpan draft — nilai
+   dapat dilanjutkan kapan saja tanpa duplikasi (`UNIQUE(applicant_id,
+   examiner_id, question_id)` + upsert). Tombol **Finalisasi** mengunci
+   penilaian: semua pertanyaan wajib bernilai dan rekomendasi wajib dipilih.
+4. Sistem menghitung otomatis: **nilai akhir pewawancara** = Σ(nilai × bobot) ÷
+   Σ(bobot) (bobot seragam = rata-rata), **total** = P1+P2+P3, dan **rata-rata**
+   = total ÷ 3 — ditetapkan hanya setelah ketiga pewawancara final; pewawancara
+   yang belum menilai tidak dianggap nol (status rekap "Belum Lengkap").
+5. Setelah lengkap, hasil gabungan ditulis otomatis ke tabel `results`
+   sehingga **Hasil Wawancara peserta**, **Data Peserta**, dan status
+   pelaksanaan di modul lama tetap berfungsi tanpa duplikasi data.
+
+### Privasi antar-pewawancara
+
+- Nilai, catatan, rekomendasi, dan total milik pewawancara lain **tidak pernah
+  dikirim** ke halaman pewawancara — `API.getScoringData` hanya mengembalikan
+  sesi & skor milik sesi aktif (identitas diambil dari token sesi di database).
+- Setiap query penilaian pewawancara memvalidasi **di dalam SQL**: keanggotaan
+  panel + penugasan unit aktif + `examiner_id = sesi aktif`; penulisan atas
+  nama pewawancara lain, skor untuk pertanyaan nonaktif, dan nilai di luar
+  rentang ditolak di server.
+- Menu Rekapitulasi, Panel Wawancara, buka-kembali penilaian, dan audit log
+  hanya untuk Superadmin (divalidasi per permintaan, bukan sekadar menu).
+- Keamanan level database: constraint `UNIQUE` anti-duplikat, trigger batas
+  3 pewawancara, FK cascade, dan kebijakan **RLS** (`migrations/002`) untuk
+  deployment dengan role database per-pengguna (pola `auth.uid()` bila
+  dimigrasikan ke Supabase).
+
+### Master Kategori & Pertanyaan (menu Kelola Pertanyaan)
+
+- Dua tab: **Kategori** (kode, nama, deskripsi/tujuan, urutan, aktif/nonaktif —
+  seed 15 kategori KAT-01..KAT-15) dan **Pertanyaan** (kode otomatis Q-0001..,
+  isi pertanyaan, indikator jawaban, bobot, rentang skor minimal–maksimal,
+  urutan ↑/↓, pindah kategori, target profesi "semua" atau profesi tertentu,
+  aktif/nonaktif, serta **tambah beberapa pertanyaan sekaligus** satu baris
+  per pertanyaan).
+- Pertanyaan khusus profesi hanya tampil pada penilaian pelamar dengan profesi
+  yang sesuai; pertanyaan nonaktif tidak muncul pada penilaian baru dan tidak
+  menerima nilai baru (divalidasi di server). Fitur penugasan soal lama tetap
+  berjalan untuk halaman Daftar Pertanyaan peserta.
+
+### Rekapitulasi & Laporan (Superadmin)
+
+- Tabel rekap per pelamar: formasi, unit, **nilai terpisah Pewawancara 1/2/3**,
+  total, rata-rata, status Lengkap/Belum Lengkap/Belum Ditugaskan.
+- Filter unit penempatan, profesi/formasi, status penilaian; pencarian nama.
+- **Ekspor Excel** (.xls) dan **Cetak/PDF** (jendela cetak browser, termasuk
+  cetak per pelamar dengan rincian nilai per kategori per pewawancara).
+- Superadmin dapat **membuka kembali** penilaian final dengan **alasan wajib**
+  (tercatat di kolom `reopened_*` dan audit log); skor pewawancara dipertahankan
+  sebagai draft untuk dikoreksi lalu difinalisasi ulang.
 
 ## Deploy ke GitHub Pages
 
