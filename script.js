@@ -351,6 +351,9 @@ const DDL_STATEMENTS = [
   `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS max_score INTEGER NOT NULL DEFAULT 100`,
   `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS display_order INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS target_professions TEXT[] NOT NULL DEFAULT '{}'`,
+  // Opsi rubrik mode wawancara terpandu: [{label, desc, score}, ...] — 5 opsi
+  // dari terbaik ke terlemah; '[]' = belum ada rubrik khusus (pakai fallback).
+  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS rubric_options JSONB NOT NULL DEFAULT '[]'`,
   `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE`,
   `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
 
@@ -563,6 +566,353 @@ const SEED_QUESTIONS_WAWANCARA = [
   { id: "qk-15-2", code: "Q-0045", text: "Bagaimana Anda bersikap bila ada instruksi kerja yang bertentangan dengan kode etik profesi?", category: "Pemahaman Regulasi dan Etika Profesi", category_id: "kat-15", description: "Indikator: komunikasi asertif, tidak melaksanakan instruksi melanggar etik, jalur pelaporan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
 ];
 
+/* ============================== MODE WAWANCARA TERPANDU ==============================
+   Rubrik 5 opsi per pertanyaan: pewawancara cukup memilih satu opsi jawaban
+   paling sesuai, sistem langsung menetapkan nilai. Urutan opsi dari terbaik ke
+   terlemah; skor mengikuti kisaran pedoman penilaian:
+   Sangat Baik 95 · Baik 85 · Cukup 75 · Kurang 65 · Sangat Kurang 50. */
+const GW_BANDS = [
+  { label: 'Sangat Baik',   score: 95 },
+  { label: 'Baik',          score: 85 },
+  { label: 'Cukup',         score: 75 },
+  { label: 'Kurang',        score: 65 },
+  { label: 'Sangat Kurang', score: 50 },
+];
+// Deskripsi opsi per pertanyaan (index 0 = Sangat Baik ... 4 = Sangat Kurang),
+// disesuaikan dengan indikator jawaban tiap pertanyaan.
+const GW_RUBRIC = {
+  'qk-01-1': [
+    'Jelas alur dan kanal pelaporan internal, tidak melindungi pelanggaran, disertai contoh tindak lanjut nyata.',
+    'Menyebut alur pelaporan dan tidak melindungi pelanggaran; contoh nyata belum detail.',
+    'Paham harus dilaporkan, tetapi alur dan kanal pelaporan belum lengkap.',
+    'Jawaban umum seperti "akan dibicarakan"; tanpa langkah konkret dan contoh.',
+    'Mengejanakan rekan atau menghindari pelaporan; salah paham alur etik.',
+  ],
+  'qk-01-2': [
+    'Tegas menolak dengan alasan standar, menawarkan alternatif, mencatat dan melaporkan, disertai contoh.',
+    'Menolak dengan alasan standar dan menawarkan alternatif; dokumentasi dan pelaporan belum disebut.',
+    'Menolak tindakan tersebut tetapi tanpa alternatif atau tanpa menyebut pelaporan.',
+    'Ragu-ragu dan cenderung mengikuti bila ditekan atasan atau rekan kerja.',
+    'Bersedia melaksanakan; tidak memahami standar profesi yang berlaku.',
+  ],
+  'qk-01-3': [
+    'Memahami kewajiban hukum kerahasiaan, praktik penyimpanan aman, dan contoh situasi penolakan akses tidak sah.',
+    'Menyebut prinsip kerahasiaan dan praktik penyimpanan aman; contoh belum konkret.',
+    'Paham pentingnya kerahasiaan; langkah praktik sehari-hari kurang jelas.',
+    'Jawaban umum; sadar atau tidak, terbiasa membahas kasus di ruang publik.',
+    'Tidak memahami kewajiban kerahasiaan informasi dan rekam medis.',
+  ],
+  'qk-02-1': [
+    'Motivasi pengabdian rasional dan pemahaman program yang benar, bukan alasan administratif semata.',
+    'Motivasi pengabdian jelas; pemahaman program cukup tetapi belum dalam.',
+    'Motivasi campuran antara pengabdian dan kepentingan pribadi; pemahaman program dangkal.',
+    'Alasan administratif atau karier semata; tidak memahami program.',
+    'Tidak dapat menyebut alasan yang masuk akal untuk mengikuti program.',
+  ],
+  'qk-02-2': [
+    'Kesediaan tegas disertai pertimbangan realistis dan rencana logistik pribadi yang matang.',
+    'Bersedia dengan pertimbangan realistis; rencana logistik masih sederhana.',
+    'Bersedia tetapi ragu-ragu; belum ada rencana nyata.',
+    'Bersedia asalkan ada kemudahan; pertimbangan sangat minim.',
+    'Menolak atau bersyarat berat di luar ketentuan penugasan.',
+  ],
+  'qk-02-3': [
+    'Sikap realistis dengan strategi kerja jelas di sarana terbatas, disertai contoh pengalaman relevan.',
+    'Realistis dan mau beradaptasi; strategi kerja belum terinci.',
+    'Menerima penugasan namun menuntut kondisi ideal terlebih dahulu.',
+    'Cenderung mengeluhkan keterbatasan; tanpa strategi kerja.',
+    'Menolak bekerja pada fasilitas dengan keterbatasan sarana.',
+  ],
+  'qk-02-4': [
+    'Komitmen penuh menyelesaikan masa penugasan dan memahami konsekuensi pembatalannya.',
+    'Berkomitmen menyelesaikan penugasan; konsekuensi pembatalan dipahami sebagian.',
+    'Bersedia tetapi menyebut kemungkinan berhenti tanpa alasan kuat.',
+    'Ragu-ragu; lebih fokus mencari celah berhenti lebih awal.',
+    'Tidak berkomitmen atau tidak mengetahui ketentuan masa penugasan.',
+  ],
+  'qk-02-5': [
+    'Menerima keputusan instansi dan tetap profesional, disertai contoh sikap serupa di masa lalu.',
+    'Menerima dan profesional; contoh penerapan belum ada.',
+    'Menerima dengan keberatan pribadi yang cukup besar.',
+    'Menyatakan akan segera mengajukan permohonan pindah.',
+    'Menolak penugasan di luar lokasi pilihannya.',
+  ],
+  'qk-03-1': [
+    'Motivasi berorientasi pelayanan publik dengan target pengembangan diri dan pelayanan yang konkret dan terukur.',
+    'Motivasi jelas; target ada tetapi masih umum.',
+    'Motivasi cukup; target samar dan belum terukur.',
+    'Motivasi lemah; tidak memiliki target.',
+    'Tidak dapat menjelaskan alasan maupun target.',
+  ],
+  'qk-03-2': [
+    'Strategi manajemen stres dan prioritas jelas, disertai contoh nyata produktivitas yang terjaga.',
+    'Ada strategi dan contoh nyata; kedalaman analisis sedang.',
+    'Menyebut strategi umum; contoh kurang spesifik.',
+    'Mengaku terbebani tekanan; tanpa strategi menghadapi.',
+    'Tidak dapat menjawab atau menyerah pada tekanan kerja.',
+  ],
+  'qk-03-3': [
+    'Rencana belajar berkelanjutan konkret: pelatihan, STS/sertifikasi, atau supervisi klinis dengan tahapan.',
+    'Rencana pengembangan jelas namun belum bertahap.',
+    'Rencana umum seperti "belajar dari pengalaman".',
+    'Belum memiliki rencana pengembangan diri.',
+    'Tidak melihat perlunya pengembangan kompetensi.',
+  ],
+  'qk-04-1': [
+    'Bahasa sederhana, verifikasi pemahaman (teach-back), dan empati, disertai contoh nyata.',
+    'Bahasa sederhana dan empati; pemahaman belum diverifikasi (teach-back).',
+    'Cara menjelaskan benar sebagian; tanpa pengecekan pemahaman.',
+    'Menggunakan jargon teknis; tidak mengecek pemahaman keluarga.',
+    'Tidak mampu menjelaskan atau bersikap tidak sabar.',
+  ],
+  'qk-04-2': [
+    'Tetap tenang, mendengarkan aktif, deeskalasi terukur, dan menindaklanjuti keluhan, disertai contoh.',
+    'Tenang dan mendengarkan aktif; tindak lanjut keluhan kurang jelas.',
+    'Tenang tetapi pasif; keluhan tidak ditindaklanjuti.',
+    'Ikut emosional atau menghindari pasien yang marah.',
+    'Membalas dengan kasar atau menyalahkan pasien/keluarga.',
+  ],
+  'qk-04-3': [
+    'Menyebut serah terima terstruktur (SBAR), rapat tim, dan hirarki komunikasi sehat, disertai contoh kolaborasi.',
+    'Menyebut serah terima terstruktur; contoh kolaborasi kurang.',
+    'Komunikasi informal saja; tanpa struktur baku.',
+    'Jawaban umum seperti "komunikasi harus baik".',
+    'Tidak memahami pentingnya komunikasi dalam tim.',
+  ],
+  'qk-05-1': [
+    'Menyebut struktur laporan, ketepatan istilah, dan pengalaman nyata menyusun laporan kasus/kegiatan.',
+    'Struktur dan pengalaman menyusun laporan ada; contoh sedang.',
+    'Menyusun laporan tetapi belum sistematis.',
+    'Jarang menyusun laporan tertulis dalam pekerjaan.',
+    'Kesulitan menyusun laporan dasar.',
+  ],
+  'qk-05-2': [
+    'Adaptif, menghindari jargon, melibatkan penerjemah/teman sejawat bila perlu, disertai contoh.',
+    'Adaptif dan menghindari jargon; strategi pendamping belum disebut.',
+    'Mau menyesuaikan bahasa tetapi caranya belum jelas.',
+    'Tetap memakai jargon; kurang mau menyesuaikan diri.',
+    'Menolak menyesuaikan bahasa dengan masyarakat setempat.',
+  ],
+  'qk-06-0a': [
+    'Menjelaskan ruang lingkup praktik, batas tindakan, dan rujukan yang tepat, disertai contoh.',
+    'Memahami kewenangan dan rujukan; detail batas tindakan kurang.',
+    'Pemahaman parsial atas batas kewenangan praktik.',
+    'Tidak yakin batas tindakan yang boleh dilakukan.',
+    'Salah konsep tentang kewenangan praktik profesi.',
+  ],
+  'qk-06-0b': [
+    'Prioritas keselamatan pasien, SOP adaptif pada sarana terbatas, dan pelaporan insiden, disertai contoh.',
+    'Menyebut prioritas keselamatan dan SOP; pelaporan insiden kurang.',
+    'Fokus pada pelayanan; keselamatan pasien belum eksplisit.',
+    'Tidak memiliki konsep SOP dan keselamatan pasien.',
+    'Pandangan bertentangan dengan prinsip keselamatan pasien.',
+  ],
+  'qk-06-dr': [
+    'Algoritma ATLS/APN tepat urut, keputusan rujukan jelas, dokumentasi lengkap.',
+    'Algoritma benar; keputusan rujukan atau dokumentasi kurang rinci.',
+    'Penanganan benar sebagian; langkah tidak utuh.',
+    'Langkah penatalaksanaan tidak sistematis.',
+    'Salah algoritma atau tidak memahami kasus kegawatdaruratan.',
+  ],
+  'qk-06-dg': [
+    'Penanganan awal benar, indikasi rujukan tepat, dan pencegahan infeksi lengkap.',
+    'Penanganan awal benar; indikasi rujukan atau pencegahan infeksi kurang.',
+    'Penanganan benar sebagian; langkah tidak utuh.',
+    'Langkah penanganan tidak sistematis.',
+    'Salah prosedur atau tidak memahami kegawatdaruratan gigi-mulut.',
+  ],
+  'qk-06-pr': [
+    'Metode asesmen (DDL/HD) tepat, prioritas masalah jelas, dan evaluasi intervensi terukur.',
+    'Metode asesmen tepat; prioritas atau evaluasi kurang rinci.',
+    'Asesmen benar sebagian; langkah tidak utuh.',
+    'Asesmen tidak sistematis.',
+    'Salah metode atau tidak memahami asesmen pasien risiko tinggi.',
+  ],
+  'qk-06-bd': [
+    'Langkah APN/resusitasi bayi baru lahir tepat, kriteria rujukan jelas, dokumentasi persalinan lengkap.',
+    'Langkah APN benar; kriteria rujukan atau dokumentasi kurang.',
+    'Penanganan benar sebagian; langkah tidak utuh.',
+    'Langkah penanganan tidak sistematis.',
+    'Salah prosedur atau tidak memahami kegawatdaruratan obstetri-neonatal.',
+  ],
+  'qk-06-ap': [
+    'Manajemen stok, substitusi rasional, dan farmakovigilans dijelaskan lengkap dengan contoh.',
+    'Manajemen stok dan substitusi rasional ada; farmakovigilans kurang.',
+    'Pengelolaan stok benar sebagian.',
+    'Pengelolaan obat tidak sistematis.',
+    'Praktik berisiko bagi keselamatan pelayanan obat.',
+  ],
+  'qk-06-te': [
+    'Jadwal pemeliharaan preventif, penanganan kerusakan, dan kalibrasi dijelaskan terencana.',
+    'Pemeliharaan preventif dan penanganan kerusakan ada; kalibrasi kurang.',
+    'Pemeliharaan benar sebagian.',
+    'Perawatan alat tidak sistematis.',
+    'Praktik berisiko terhadap kesiapan alat vital.',
+  ],
+  'qk-06-fi': [
+    'Asesmen fungsi, program rehabilitasi bertahap realistis, dan edukasi keluarga lengkap.',
+    'Asesmen dan program bertahap ada; edukasi keluarga kurang.',
+    'Program rehabilitasi benar sebagian.',
+    'Program tidak sistematis.',
+    'Salah prinsip rehabilitasi pasca-stroke.',
+  ],
+  'qk-06-an': [
+    'Checklist alat, monitoring standar sebelum-sesudah tindakan, dan kesiapan komplikasi awal lengkap.',
+    'Checklist dan monitoring standar ada; penanganan komplikasi kurang.',
+    'Persiapan benar sebagian.',
+    'Persiapan dan pemantauan tidak sistematis.',
+    'Praktik berisiko bagi keselamatan pasien anestesi.',
+  ],
+  'qk-06-ra': [
+    'Prinsip ALARA, penggunaan pelindung, dan pembatasan repetisi eksposur diterapkan konsisten.',
+    'ALARA dan pelindung ada; pembatasan eksposur kurang.',
+    'Proteksi benar sebagian.',
+    'Proteksi radiasi tidak sistematis.',
+    'Praktik berisiko paparan radiasi bagi pasien/petugas.',
+  ],
+  'qk-07-1': [
+    'Pengetahuan wilayah baik: sebaran fasilitas dan isu pelayanan daerah disebut dengan tepat.',
+    'Pengetahuan dasar wilayah ada; isu pelayanan kurang dalam.',
+    'Hanya memiliki pengetahuan sangat umum tentang wilayah.',
+    'Hampir tidak mengetahui wilayah penugasan.',
+    'Informasi mendasar salah atau tidak tahu sama sekali.',
+  ],
+  'qk-07-2': [
+    'Memahami transformasi primer, indikator kesehatan dasar, dan kaitannya dengan peran profesi.',
+    'Memahami arah pembangunan kesehatan nasional secara umum.',
+    'Jawaban sangat umum tanpa rujukan kebijakan.',
+    'Tidak memahami arah kebijakan kesehatan.',
+    'Salah konsep peran tenaga kesehatan nasional.',
+  ],
+  'qk-08-1': [
+    'Akar masalah teridentifikasi, langkah solusi runtut, dan hasil terukur.',
+    'Contoh nyata dengan langkah solusi baik; hasil kurang terukur.',
+    'Contoh umum tanpa hasil yang jelas.',
+    'Tidak dapat memberikan contoh.',
+    'Menghindari pertanyaan atau jawaban tidak relevan.',
+  ],
+  'qk-08-2': [
+    'Prioritas keselamatan pasien, alternatif alat/rujukan, dan pelaporan kerusakan dijawab cepat dan tepat.',
+    'Alternatif alat/rujukan ada; pelaporan kerusakan kurang.',
+    'Mencari alternatif saja tanpa prioritas keselamatan.',
+    'Bingung; tidak ada langkah yang bisa disebut.',
+    'Melanjutkan pemeriksaan tanpa penanganan yang aman.',
+  ],
+  'qk-09-1': [
+    'Menghargai peran tiap profesi, komunikasi terstruktur, dan contoh kolaborasi kasus nyata.',
+    'Kolaborasi baik; struktur komunikasi belum disebut.',
+    'Kerja sama umum; tanpa contoh kolaborasi.',
+    'Cenderung bekerja sendiri tanpa tim.',
+    'Menganggap peran profesi lain tidak diperlukan.',
+  ],
+  'qk-09-2': [
+    'Fokus pada kepentingan pasien, mediasi baik, dan kesepakatan berbasis data, disertai contoh.',
+    'Mediasi baik; dasar data kurang ditekankan.',
+    'Menyerah pada senioritas tanpa diskusi.',
+    'Menghindari konflik tanpa penyelesaian.',
+    'Memaksakan pendapat atau memicu konflik.',
+  ],
+  'qk-10-1': [
+    'Strategi adaptasi konkret, sikap terbuka terhadap budaya lokal, dan contoh nyata.',
+    'Adaptif dan terbuka; strategi belum rinci.',
+    'Menyesuaikan diri secara pasif.',
+    'Kesulitan beradaptasi tanpa solusi.',
+    'Menolak menyesuaikan diri dengan lingkungan baru.',
+  ],
+  'qk-10-2': [
+    'Contoh nyata, penyesuaian cara kerja, dan mutu pelayanan tetap terjaga.',
+    'Contoh nyata ada; aspek mutu tidak dibahas.',
+    'Pengalaman singkat tanpa penyesuaian cara kerja.',
+    'Tidak punya pengalaman dan tanpa strategi.',
+    'Menyerah pada keterbatasan lingkungan kerja.',
+  ],
+  'qk-11-1': [
+    'Kepatuhan jam kerja/jadwal piket dan komitmen saat tugas luar, disertai rekam jejak.',
+    'Disiplin baik; bukti rekam jejak kurang.',
+    'Disiplin cukup dengan catatan tertentu.',
+    'Pandangan longgar terhadap jam kerja.',
+    'Tidak menganggap disiplin penting.',
+  ],
+  'qk-11-2': [
+    'Solusi menjaga pelayanan, koordinasi atasan, dan dokumentasi kejadian disebut lengkap.',
+    'Solusi dan koordinasi ada; dokumentasi kurang.',
+    'Hanya menggantikan jaga tanpa koordinasi.',
+    'Membiarkan jaga pelayanan kosong.',
+    'Tidak peduli kelanjutan pelayanan.',
+  ],
+  'qk-12-1': [
+    'Empati, penjelasan yang jelas, dan upaya perbaikan alur pelayanan, disertai contoh.',
+    'Empati dan penjelasan baik; perbaikan alur kurang.',
+    'Hanya meminta maaf tanpa tindak lanjut.',
+    'Defensif saat menerima keluhan.',
+    'Mengabaikan keluhan pasien.',
+  ],
+  'qk-12-2': [
+    'Contoh konkret (lansia, ibu, penyandang disabilitas, kemiskinan) dengan tindakan nyata dan dampak.',
+    'Contoh nyata ada; tindakan kurang rinci.',
+    'Contoh umum tanpa situasi nyata.',
+    'Tidak memiliki contoh.',
+    'Sikap tidak empatik terhadap kelompok rentan.',
+  ],
+  'qk-13-1': [
+    'Peran nyata, pembagian tugas jelas, dan pencapaian kegiatan terukur.',
+    'Pengalaman memimpin ada; hasil kurang terukur.',
+    'Ikut kegiatan tanpa peran kepemimpinan.',
+    'Belum pernah memimpin dan belum siap.',
+    'Tidak tertarik memimpin atau mengoordinasikan.',
+  ],
+  'qk-13-2': [
+    'Inisiatif berbasis data dengan hasil perbaikan yang berkelanjutan.',
+    'Inisiatif nyata; hasil belum diukur atau belum berkelanjutan.',
+    'Inisiatif kecil tanpa kelanjutan.',
+    'Hanya menjalankan instruksi atasan.',
+    'Tidak melihat perlunya inisiatif perbaikan.',
+  ],
+  'qk-14-1': [
+    'Kesiapan realistis, rencana hunian dan transportasi jelas, serta komitmen tinggal selama penugasan.',
+    'Siap dengan rencana logistik sederhana.',
+    'Siap tetapi keraguan logistik cukup besar.',
+    'Belum memikirkan logistik penempatan.',
+    'Tidak siap atau menyertakan syarat berat.',
+  ],
+  'qk-14-2': [
+    'Rencana kontribusi konkret sesuai profesi (UKS, promotif-preventif, pelayanan poli) dan berkelanjutan.',
+    'Rencana kontribusi jelas namun masih umum.',
+    'Kontribusi belum dirancang.',
+    'Tidak memiliki rencana kontribusi.',
+    'Tidak berniat berkontribusi bagi masyarakat.',
+  ],
+  'qk-15-1': [
+    'Menyebut regulasi relevan (UU Kesehatan, PP, aturan organisasi profesi) dan kewajiban registrasi/STR dengan tepat.',
+    'Menyebut regulasi inti; detail kewajiban registrasi kurang.',
+    'Tahu ada regulasi tetapi tidak dapat menyebutkannya.',
+    'Tidak memahami regulasi praktik profesi.',
+    'Salah kaprah tentang aturan praktik profesi.',
+  ],
+  'qk-15-2': [
+    'Komunikasi asertif, tidak melaksanakan instruksi melanggar etik, dan melaporkan lewat jalur tepat.',
+    'Menolak dengan baik; jalur pelaporan kurang jelas.',
+    'Ragu menghadapi instruksi yang tidak etis.',
+    'Cenderung mengikuti instruksi meski bertentangan dengan etik.',
+    'Melaksanakan instruksi yang melanggar kode etik.',
+  ],
+};
+// Opsi rubrik sebuah pertanyaan; fallback generik bila rubrik khusus belum ada.
+const gwRubricFor = (q) => {
+  const arr = GW_RUBRIC[q.id];
+  const gen = [
+    'Jawaban lengkap sesuai indikator, disertai contoh pengalaman nyata dan hasil yang jelas.',
+    'Jawaban sesuai indikator dengan contoh nyata; penjelasan belum terlalu dalam.',
+    'Jawaban benar sebagian; contoh masih umum dan kurang spesifik.',
+    'Jawaban menyentuh indikator secara permukaan; tanpa contoh nyata.',
+    'Jawaban tidak sesuai indikator, salah konsep, atau menghindari pertanyaan.',
+  ];
+  return GW_BANDS.map((b, i) => ({
+    label: b.label, score: b.score,
+    desc: (arr && arr[i]) || gen[i],
+  }));
+};
+
 // INSERT multi-baris generik; kolom jsonb di-JSON.stringify lalu di-cast ::jsonb
 function multiInsert(table, columns, jsonCols, rows) {
   const params = [];
@@ -607,6 +957,7 @@ const mapQuestion = (r) => ({
   max_score: (r.max_score == null) ? 100 : Number(r.max_score),
   display_order: (r.display_order == null) ? 0 : Number(r.display_order),
   target_professions: Array.isArray(r.target_professions) ? r.target_professions : [],
+  rubric_options: Array.isArray(r.rubric_options) ? r.rubric_options : [],
   is_active: r.is_active === undefined ? true : !!r.is_active,
   category_name: r.category_name || null,
   updated_at: r.updated_at || null,
@@ -885,13 +1236,14 @@ NeonDB.ensureSchemaAndSeed = async function () {
     const qwTuples = SEED_QUESTIONS_WAWANCARA.map(q => {
       const vals = [q.id, q.code, q.text, q.category, q.category_id, q.description,
         q.weight, q.min_score, q.max_score, q.display_order,
-        pgTextArray(q.target_professions), q.is_active];
+        pgTextArray(q.target_professions), q.is_active !== false,
+        JSON.stringify(GW_RUBRIC[q.id] || [])];
       return '(' + vals.map(v => { qwParams.push(v); return '$' + qwParams.length; }).join(', ') + ')';
     });
     await this.query(
       'INSERT INTO ' + T + 'questions ' +
       '(id, code, text, category, category_id, description, weight, min_score, max_score, ' +
-      'display_order, target_professions, is_active) VALUES ' + qwTuples.join(', ') +
+      'display_order, target_professions, is_active, rubric_options) VALUES ' + qwTuples.join(', ') +
       ' ON CONFLICT DO NOTHING', qwParams);
   }
 
@@ -1857,9 +2209,11 @@ const API = {
     return { session: after.session, scores: after.scores };
   },
 
-  /* Finalisasi: kunci penilaian pewawancara untuk pelamar ini. Semua
-     pertanyaan aktif pada konteks wajib bernilai; total dihitung dari
-     (nilai × bobot) / jumlah bobot. */
+  /* Finalisasi: kunci penilaian pewawancara untuk pelamar ini. Minimal satu
+     pertanyaan wajib bernilai; total dihitung dari (nilai × bobot) pertanyaan
+     yang dinilai / jumlah bobotnya — sehingga pewawancara dapat memakai set
+     soal terpandu (inti) maupun set lengkap. Semua yang pernah dinilai tetap
+     terekam; UI mendorong kelengkapan sebelum finalisasi. */
   async finalizeSession(applicant_id, notes, recommendation) {
     const u = await this._assertCanScore(applicant_id);
     const ctx = await this.getScoringData(applicant_id);
@@ -1871,17 +2225,17 @@ const API = {
     }
     const scoreMap = {};
     ctx.scores.forEach(s => { scoreMap[s.question_id] = s.score; });
-    const missing = ctx.questions.filter(q => scoreMap[q.id] === undefined || scoreMap[q.id] === null);
-    if (missing.length) {
-      throw new Error('Masih ada ' + missing.length + ' pertanyaan yang belum diberi nilai.');
+    const scored = ctx.questions.filter(q => scoreMap[q.id] !== undefined && scoreMap[q.id] !== null);
+    if (!scored.length) {
+      throw new Error('Belum ada satu pun pertanyaan yang diberi nilai.');
     }
     const rec = (recommendation === 'lulus' || recommendation === 'tidak_lulus')
       ? recommendation : null;
     if (!rec) throw new Error('Pilih rekomendasi akhir (Lulus / Tidak Lulus) sebelum finalisasi.');
 
-    // Nilai akhir pewawancara = Σ(nilai × bobot) / Σ(bobot); bobot semua 1 → rata-rata
+    // Nilai akhir pewawancara = Σ(nilai × bobot pertanyaan bernilai) / Σ(bobotnya)
     let wsum = 0, wsx = 0;
-    ctx.questions.forEach(q => {
+    scored.forEach(q => {
       const w = (q.weight > 0 ? Number(q.weight) : 0) || 1;
       wsum += w;
       wsx += Number(scoreMap[q.id]) * w;
@@ -2554,6 +2908,7 @@ function navigate(view) {
 }
 
 async function renderView() {
+  gwCleanup(); // hentikan sesi terpandu aktif (timer autosave) saat pindah halaman
   const c = $('#content');
   const r = state.user ? state.user.role : null;
   const v = state.view;
@@ -3064,6 +3419,8 @@ async function pcPeserta(c, title) {
       '<td>' + (p.result_status ? statusBadge(p.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
       '<td class="td-num">' + (p.result_total != null ? p.result_total : '—') + '</td>' +
       '<td><div class="td-actions">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-guided="' + p.id + '">' +
+          icon('clipboard', 14) + ' Wawancara Terpandu</button>' +
         '<button type="button" class="btn btn-outline btn-sm" data-detail="' + p.id + '">' + icon('eye', 14) + ' Detail</button>' +
         '<button type="button" class="btn btn-outline btn-sm" data-manage="' + p.id + '">' + icon('edit', 14) + ' Kelola Soal</button>' +
       '</div></td>' +
@@ -3098,6 +3455,8 @@ async function pcPeserta(c, title) {
     btn.addEventListener('click', () => openApplicantDetail(btn.dataset.detail)));
   $$('button[data-manage]', c).forEach(btn =>
     btn.addEventListener('click', () => openAssignmentModal(btn.dataset.manage)));
+  $$('button[data-guided]', c).forEach(btn =>
+    btn.addEventListener('click', () => openGuidedInterview(btn.dataset.guided)));
 }
 
 /* Detail pelamar (akses divalidasi di lapisan data) */
@@ -3289,6 +3648,10 @@ async function pcPenilaian(c, title) {
       '<td><div class="td-actions">' +
         '<button type="button" class="btn btn-primary btn-sm" data-nilai="' + p.id + '">' +
           icon('edit', 14) + ' ' + (p.my_status === 'final' ? 'Lihat Penilaian' : (p.my_status === 'draft' ? 'Lanjutkan' : 'Mulai Menilai')) + '</button>' +
+        (p.my_status !== 'final'
+          ? '<button type="button" class="btn btn-outline btn-sm" data-guided="' + p.id + '">' +
+            icon('clipboard', 14) + ' Terpandu</button>'
+          : '') +
       '</div></td>' +
     '</tr>').join('');
 
@@ -3306,6 +3669,8 @@ async function pcPenilaian(c, title) {
 
   $$('button[data-nilai]', c).forEach(btn =>
     btn.addEventListener('click', () => openScoreForm(btn.dataset.nilai)));
+  $$('button[data-guided]', c).forEach(btn =>
+    btn.addEventListener('click', () => openGuidedInterview(btn.dataset.guided)));
 }
 
 /* Form penilaian per pelamar (dikelompokkan per kategori, nilai + catatan) */
@@ -3534,7 +3899,468 @@ API.saveScoreFormAutosave = function (entries, notes) {
   return API.saveScoreDraft(pid, entries, notes, $('#iw-rec') ? $('#iw-rec').value : null);
 };
 
-/* ==== BAGIAN 4 ==== */
+/* ============================== MODE WAWANCARA TERPANDU ==============================
+   Alur mudah menilai langsung dari menu Peserta Tes (dan Penilaian Wawancara):
+   1) PILIH SOAL   — preset "Set Inti" (1 soal terbaik tiap kategori + soal
+                     profesi) atau "Semua Soal Aktif", bebas centang sendiri.
+   2) SESI TERPANDU— satu pertanyaan per layar dengan indikator jawaban; cukup
+                     pilih 1 dari 5 opsi rubrik, nilai ditetapkan otomatis,
+                     tersimpan otomatis (upsert) beberapa detik setelah dipilih.
+   3) RINGKASAN    — subtotal per kategori, nilai akhir (pratinjau), rekomendasi
+                     disarankan otomatis, lalu Simpan Sementara / Finalisasi.
+   Penyimpanan memakai API.saveScoreDraft & API.finalizeSession yang sama dengan
+   form penilaian klasik → tabel, validasi, dan anti-duplikasi identik. */
+
+const GW_STAGES = [
+  { name: 'Tahap 1 · Pembukaan: Integritas & Loyalitas', cats: ['kat-01', 'kat-02'] },
+  { name: 'Tahap 2 · Motivasi, Komunikasi & Bahasa', cats: ['kat-03', 'kat-04', 'kat-05'] },
+  { name: 'Tahap 3 · Kompetensi Profesi & Wawasan', cats: ['kat-06', 'kat-07'] },
+  { name: 'Tahap 4 · Pemecahan Masalah & Kerja Tim', cats: ['kat-08', 'kat-09', 'kat-10'] },
+  { name: 'Tahap 5 · Disiplin, Pelayanan & Kepemimpinan', cats: ['kat-11', 'kat-12', 'kat-13'] },
+  { name: 'Tahap 6 · Kesiapan Penempatan & Etika Profesi', cats: ['kat-14', 'kat-15'] },
+];
+
+let GW = null; // state sesi terpandu aktif
+
+function gwCleanup() {
+  if (!GW) return;
+  if (GW.saveTimer) clearTimeout(GW.saveTimer);
+  if (GW.advTimer) clearTimeout(GW.advTimer);
+  GW = null;
+}
+
+/* Set inti: pertanyaan pertama (urut display_order) tiap kategori + soal
+   khusus profesi pelamar. Mengalir 15-16 soal untuk sesi 30-45 menit. */
+function gwCoreSet(questions, profesi) {
+  const prof = String(profesi || '').trim().toLowerCase();
+  const core = [];
+  ['kat-01','kat-02','kat-03','kat-04','kat-05','kat-06','kat-07','kat-08',
+   'kat-09','kat-10','kat-11','kat-12','kat-13','kat-14','kat-15'].forEach(cid => {
+    const pool = questions.filter(q => q.category_id === cid);
+    if (!pool.length) return;
+    if (cid === 'kat-06') {
+      const sp = pool.filter(q => q.target_professions.some(t =>
+        String(t).trim().toLowerCase() === prof));
+      if (sp.length) core.push(sp[0]);
+    }
+    core.push(pool[0]);
+  });
+  return core;
+}
+
+async function openGuidedInterview(pid) {
+  let data;
+  try {
+    data = await API.getScoringData(pid);
+  } catch (err) {
+    toast(err.message || 'Akses ditolak.', 'error');
+    return;
+  }
+  gwCleanup();
+  const answers = {};           // qid → { score, note }
+  (data.scores || []).forEach(sc => {
+    answers[sc.question_id] = { score: Number(sc.score), note: sc.note || '' };
+  });
+  const answeredQids = Object.keys(answers);
+  const core = gwCoreSet(data.questions, data.applicant.profesi);
+  const coreIds = core.map(q => q.id);
+  // Pra-pilih: set inti ∪ soal yang pernah dinilai (tidak ada kerja hilang)
+  const selected = new Set([...coreIds, ...answeredQids.filter(id =>
+    data.questions.some(q => q.id === id))]);
+  const catById = {};
+  data.questions.forEach(q => { catById[q.id] = q.category_id; });
+  GW = {
+    pid, data, answers, selected, step: 'pilih', idx: 0,
+    notes: (data.session && data.session.notes) || '',
+    rec: (data.session && data.session.recommendation) || '',
+    saveTimer: null, advTimer: null, lastSaved: null, saving: false,
+    order: [], catById,
+  };
+  gwRender();
+}
+
+/* Simpan (draft) seluruh nilai yang ada — dipanggil debounce & saat pindah langkah */
+function gwFlushSave(showStatus) {
+  if (!GW || !GW.pid) return Promise.resolve();
+  const entries = Object.keys(GW.answers).map(qid => ({
+    question_id: qid, score: GW.answers[qid].score, note: GW.answers[qid].note || '',
+  }));
+  if (!entries.length && !GW.notes.trim()) return Promise.resolve();
+  GW.saving = true;
+  gwSaveStatus('saving');
+  return API.saveScoreDraft(GW.pid, entries, GW.notes.trim(), GW.rec || null)
+    .then(() => {
+      GW.saving = false;
+      GW.lastSaved = new Date();
+      if (showStatus) gwSaveStatus('ok');
+      gwSetDirty(false);
+    })
+    .catch(err => {
+      GW.saving = false;
+      if (showStatus) gwSaveStatus('error');
+      toast('Gagal menyimpan: ' + (err.message || 'kesalahan database') +
+        '. Nilai tetap ada di layar; coba simpan lagi.', 'error');
+    });
+}
+
+function gwQueueSave() {
+  if (!GW) return;
+  gwSetDirty(true);
+  if (GW.saveTimer) clearTimeout(GW.saveTimer);
+  GW.saveTimer = setTimeout(() => gwFlushSave(true), 1200);
+}
+
+function gwSetDirty(v) {
+  if (!GW) return;
+  GW.dirty = v;
+  const b = $('#gw-save-draft');
+  if (b) { b.disabled = false; b.innerHTML = icon('clock', 15) + (v ? ' Menyimpan…' : ' Simpan Sementara'); }
+}
+
+function gwSaveStatus(kind) {
+  const el = $('#gw-save-status');
+  if (!el) return;
+  if (kind === 'saving') el.innerHTML = '<span class="gw-dot gw-dot-wait"></span> Menyimpan…';
+  else if (kind === 'ok') el.innerHTML = '<span class="gw-dot gw-dot-ok"></span> Tersimpan ' +
+    GW.lastSaved.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+  else if (kind === 'error') el.innerHTML = '<span class="gw-dot gw-dot-err"></span> Gagal — ulangi';
+}
+
+function gwStageOf(q) {
+  return GW_STAGES.find(s => s.cats.includes(q.category_id)) || GW_STAGES[0];
+}
+
+/* ---------- LANGKAH 1: PILIH SOAL ---------- */
+function gwRenderPilih() {
+  const a = GW.data.applicant;
+  const qs = GW.data.questions;
+  const isFinal = !!(GW.data.session && GW.data.session.status === 'final');
+  if (isFinal) { GW.step = 'ringkas'; return gwRenderRingkas(); }
+
+  const coreIds = new Set(gwCoreSet(qs, a.profesi).map(q => q.id));
+  const answered = new Set(Object.keys(GW.answers));
+  const stageCards = GW_STAGES.map(s => {
+    const rows = qs.filter(q => s.cats.includes(q.category_id)).map(q =>
+      '<label class="gw-pick-row">' +
+        '<input type="checkbox" data-gwpick="' + q.id + '"' + (GW.selected.has(q.id) ? ' checked' : '') + '>' +
+        '<span class="gw-pick-txt"><span class="gw-pick-cat">' + esc(q.category_name || q.category) + '</span>' +
+        esc(q.text) + '</span>' +
+        (q.target_professions.length ? '<span class="badge badge-blue">' + esc(q.target_professions[0]) + '</span>' : '') +
+        (answered.has(q.id) ? '<span class="badge badge-green">sudah ada nilai</span>' : '') +
+        (coreIds.has(q.id) ? '<span class="badge badge-navy">inti</span>' : '') +
+      '</label>').join('');
+    const n = qs.filter(q => s.cats.includes(q.category_id) && GW.selected.has(q.id)).length;
+    return '<div class="card gw-stage-card"><div class="card-row"><h3 class="gw-stage-name">' +
+      esc(s.name) + '</h3><span class="badge badge-navy" data-stagecount="' + s.cats.join() + '">' +
+      n + ' soal dipilih</span></div>' + rows + '</div>';
+  }).join('');
+
+  $('#content').innerHTML = pageHead('Wawancara Terpandu',
+    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Kembali</button>') +
+    '<div class="banner banner-blue gw-banner-left">' + icon('clipboard', 16) +
+      ' Tiga langkah mudah: <b>1) Pilih soal</b> yang Anda tanyakan → <b>2) pilih satu opsi jawaban</b> per soal ' +
+      '(nilai otomatis, tersimpan otomatis) → <b>3) ringkasan & finalisasi</b>. Penilaian Anda tetap ' +
+      '<b>independen dan rahasia</b>.</div>' +
+    '<div class="card gw-preset-card">' +
+      '<h2 class="card-title">1 · Pilih Soal untuk ' + esc(a.name) + '</h2>' +
+      '<p class="muted small">Soal aktif sesuai profesi pelamar: <b>' + qs.length + '</b>. ' +
+      'Gunakan preset atau centang sendiri; urutan sesi sudah disusun mengalir dari pembukaan ke penutup.</p>' +
+      '<div class="gw-preset-row">' +
+        '<button type="button" class="btn btn-primary btn-sm" id="gw-preset-core">' + icon('check', 14) +
+          ' Set Inti (' + coreIds.size + ' soal) — Direkomendasikan</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" id="gw-preset-all">' + icon('list', 14) +
+          ' Semua Soal Aktif (' + qs.length + ')</button>' +
+        '<span class="badge badge-orange" id="gw-pick-count"></span>' +
+      '</div>' +
+    '</div>' + stageCards +
+    '<div class="card gw-preset-card"><div class="form-foot gw-foot">' +
+      '<button type="button" class="btn btn-outline" id="gw-back2">Kembali ke Daftar</button>' +
+      '<button type="button" class="btn btn-success" id="gw-start">' + icon('clipboard', 16) +
+      ' Mulai Sesi Terpandu</button></div></div>';
+
+  $('#gw-back').addEventListener('click', gwLeave);
+  $('#gw-back2').addEventListener('click', gwLeave);
+  const refreshCount = () => {
+    GW.selected = new Set($$('input[data-gwpick]').filter(i => i.checked).map(i => i.dataset.gwpick));
+    const n = GW.selected.size;
+    $('#gw-pick-count').textContent = n + ' soal dipilih';
+    $$('[data-stagecount]').forEach(el => {
+      const cats = el.dataset.stagecount.split(',');
+      const cnt = qs.filter(q => cats.includes(q.category_id) && GW.selected.has(q.id)).length;
+      el.textContent = cnt + ' soal dipilih';
+    });
+    $('#gw-start').disabled = n === 0;
+  };
+  $$('input[data-gwpick]').forEach(i => i.addEventListener('change', refreshCount));
+  $('#gw-preset-core').addEventListener('click', () => {
+    $$('input[data-gwpick]').forEach(i => { i.checked = coreIds.has(i.dataset.gwpick); });
+    refreshCount();
+    toast('Set inti dipilih: ' + coreIds.size + ' soal mengalir dari pembukaan sampai penutup.', 'info');
+  });
+  $('#gw-preset-all').addEventListener('click', () => {
+    $$('input[data-gwpick]').forEach(i => { i.checked = true; });
+    refreshCount();
+  });
+  refreshCount();
+  $('#gw-start').addEventListener('click', () => {
+    if (!GW.selected.size) { toast('Pilih minimal satu soal.', 'error'); return; }
+    // Urutan sesi = urutan tahapan → urutan kategori → urutan soal (mengalir)
+    GW.order = qs.filter(q => GW.selected.has(q.id)).map(q => q.id);
+    GW.idx = 0;
+    GW.step = 'isi';
+    gwFlushSave(false);
+    gwRender();
+  });
+}
+
+function gwLeave() {
+  const p = GW ? gwFlushSave(true) : Promise.resolve();
+  gwCleanup();
+  p.finally ? p.finally(() => renderView()) : renderView();
+}
+
+/* ---------- LANGKAH 2: SESI TERPANDU (satu soal per layar) ---------- */
+function gwRenderIsi() {
+  const qs = GW.data.questions;
+  const q = qs.find(x => x.id === GW.order[GW.idx]);
+  if (!q) { GW.step = 'ringkas'; return gwRenderRingkas(); }
+  const stage = gwStageOf(q);
+  const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
+    ? q.rubric_options : gwRubricFor(q);
+  const ans = GW.answers[q.id];
+  const answeredN = GW.order.filter(id => GW.answers[id] && GW.answers[id].score != null).length;
+  const pct = Math.round(answeredN / GW.order.length * 100);
+  const dots = GW.order.map((id, i) => {
+    const done = GW.answers[id] && GW.answers[id].score != null;
+    return '<button type="button" class="gw-dot-btn' + (i === GW.idx ? ' cur' : (done ? ' done' : '')) +
+      '" data-gwdot="' + i + '" title="Soal ' + (i + 1) + '">' + (i + 1) + '</button>';
+  }).join('');
+
+  $('#content').innerHTML = pageHead('Wawancara Terpandu — ' + GW.data.applicant.name,
+    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Akhiri Sesi</button>') +
+    '<div class="card gw-run-card">' +
+      '<div class="gw-run-top">' +
+        '<span class="chip">' + esc(stage.name) + '</span>' +
+        '<span class="gw-prog-label">Soal <b>' + (GW.idx + 1) + '</b> dari ' + GW.order.length +
+          ' · terjawab <b>' + answeredN + '</b></span>' +
+        '<span class="gw-savestatus" id="gw-save-status">' + (GW.dirty ? '<span class="gw-dot gw-dot-wait"></span> Menyimpan…' : '') + '</span>' +
+      '</div>' +
+      '<div class="gw-progress"><span style="width:' + pct + '%"></span></div>' +
+      '<div class="gw-dots">' + dots + '</div>' +
+      '<div class="gw-qblock">' +
+        '<p class="gw-qtext">' + esc(q.text) + '</p>' +
+        (q.description ? '<p class="gw-qind">' + icon('list', 14) + ' ' + esc(q.description) + '</p>' : '') +
+      '</div>' +
+      '<p class="gw-choose">Pilih satu opsi yang paling sesuai — nilai langsung ditetapkan sistem:</p>' +
+      '<div class="gw-opts">' + opts.map((o, i) =>
+        '<button type="button" class="gw-opt' + (ans && ans.score === o.score ? ' sel' : '') +
+        '" data-gwopt="' + i + '">' +
+          '<span class="gw-opt-head"><span class="gw-opt-label">' + esc(o.label) + '</span>' +
+          '<span class="gw-opt-score">' + o.score + '</span></span>' +
+          '<span class="gw-opt-desc">' + esc(o.desc) + '</span>' +
+        '</button>').join('') + '</div>' +
+      '<div class="field field-full gw-note-field"><label for="gw-note">Catatan jawaban pelamar (opsional)</label>' +
+        '<input id="gw-note" type="text" maxlength="500" value="' + esc(ans ? (ans.note || '') : '') +
+        '" placeholder="Poin penting jawaban pelamar…"></div>' +
+      '<div class="form-foot gw-foot">' +
+        '<button type="button" class="btn btn-outline" id="gw-prev"' + (GW.idx === 0 ? ' disabled' : '') + '>‹ Sebelumnya</button>' +
+        '<button type="button" class="btn btn-outline" id="gw-skip">Lewati dulu</button>' +
+        (GW.idx === GW.order.length - 1
+          ? '<button type="button" class="btn btn-success" id="gw-tosum">' + icon('chart', 15) + ' Ringkasan & Finalisasi</button>'
+          : '<button type="button" class="btn btn-primary" id="gw-next">Berikutnya ›</button>') +
+      '</div>' +
+    '</div>';
+
+  $('#gw-back').addEventListener('click', gwLeave);
+  const go = (i) => {
+    GW.idx = Math.max(0, Math.min(GW.order.length - 1, i));
+    gwFlushSave(false);
+    gwRender();
+  };
+  $('#gw-prev').addEventListener('click', () => go(GW.idx - 1));
+  const noteEl = $('#gw-note');
+  noteEl.addEventListener('input', () => {
+    const a = GW.answers[q.id] || { score: null, note: '' };
+    a.note = noteEl.value;
+    GW.answers[q.id] = a;
+    gwQueueSave();
+  });
+  $$('.gw-opt').forEach(btn => btn.addEventListener('click', () => {
+    const o = opts[Number(btn.dataset.gwopt)];
+    GW.answers[q.id] = { score: o.score, note: noteEl.value };
+    gwQueueSave();
+    toast('Nilai ' + o.score + ' (' + o.label + ') tercatat — otomatis tersimpan.', 'success');
+    if (GW.advTimer) clearTimeout(GW.advTimer);
+    if (GW.idx < GW.order.length - 1) {
+      GW.advTimer = setTimeout(() => go(GW.idx + 1), 450);
+      const nextBtn = $('#gw-next');
+      if (nextBtn) nextBtn.classList.add('btn-loading');
+    } else {
+      GW.step = 'ringkas';
+      gwRender();
+    }
+  }));
+  $$('.gw-dot-btn').forEach(d => d.addEventListener('click', () => go(Number(d.dataset.gwdot))));
+  const skip = $('#gw-skip');
+  if (skip) skip.addEventListener('click', () => {
+    if (GW.idx < GW.order.length - 1) go(GW.idx + 1);
+    else { GW.step = 'ringkas'; gwRender(); }
+  });
+  const tosum = $('#gw-tosum');
+  if (tosum) tosum.addEventListener('click', () => { GW.step = 'ringkas'; gwFlushSave(false); gwRender(); });
+  const nextBtn = $('#gw-next');
+  if (nextBtn) nextBtn.addEventListener('click', () => go(GW.idx + 1));
+}
+
+/* ---------- LANGKAH 3: RINGKASAN & FINALISASI ---------- */
+function gwRenderRingkas() {
+  const qs = GW.data.questions;
+  const isFinal = !!(GW.data.session && GW.data.session.status === 'final');
+  const cats = [];
+  qs.forEach(q => {
+    if (!GW.selected.has(q.id) && !GW.answers[q.id]) return;
+    let g = cats.find(x => x.id === q.category_id);
+    if (!g) { g = { id: q.category_id, name: q.category_name || q.category, items: [] }; cats.push(g); }
+    g.items.push(q);
+  });
+  const allEntries = [];
+  const catRows = cats.map(g => {
+    const entries = g.items.map(q => ({ score: GW.answers[q.id] ? GW.answers[q.id].score : null, weight: q.weight }));
+    entries.forEach(e => { if (e.score != null) allEntries.push(e); });
+    const sub = iwWeightedAvg(entries);
+    const fill = entries.filter(e => e.score != null).length;
+    return '<div class="gw-sum-row"><span class="gw-sum-cat">' + esc(g.name) + '</span>' +
+      '<span class="muted small">' + fill + '/' + g.items.length + ' soal</span>' +
+      '<b class="gw-sum-val">' + (sub ? sub.value : '—') + '</b></div>';
+  }).join('');
+
+  const tot = iwWeightedAvg(allEntries);
+  const totVal = tot ? tot.value : null;
+  const selectedUnanswered = GW.order.filter(id =>
+    !(GW.answers[id] && GW.answers[id].score != null));
+  const notSelected = qs.filter(q => !GW.selected.has(q.id));
+  const sugRec = totVal == null ? '' : (totVal >= 75 ? 'lulus' : 'tidak_lulus');
+  const recVal = GW.rec || sugRec;
+
+  const missingBlock = selectedUnanswered.length
+    ? '<div class="card gw-miss-card"><h3 class="card-title">Lengkapi Soal yang Belum Dinilai (' +
+      selectedUnanswered.length + ')</h3><p class="muted small">Pilih opsi di bawah langsung dari halaman ini — ' +
+      'nilai tersimpan otomatis.</p>' +
+      selectedUnanswered.map(qid => {
+        const q = qs.find(x => x.id === qid);
+        const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
+          ? q.rubric_options : gwRubricFor(q);
+        return '<div class="gw-miss-item"><p class="gw-miss-q">' + esc(q.text) + '</p>' +
+          '<div class="gw-miss-opts">' + opts.map((o, i) =>
+            '<button type="button" class="gw-miss-opt" data-gwmiss="' + qid + '|' + i + '">' +
+            esc(o.label) + ' · ' + o.score + '</button>').join('') + '</div></div>';
+      }).join('') + '</div>'
+    : '';
+
+  $('#content').innerHTML = pageHead('Ringkasan Penilaian — ' + GW.data.applicant.name,
+    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Kembali</button>') +
+    (isFinal
+      ? '<div class="banner banner-green">' + icon('check', 16) + ' Penilaian <b>DIFINALISASI dan TERKUNCI</b>' +
+        (GW.data.session.finalized_at ? ' pada ' + fmtDate(GW.data.session.finalized_at) : '') +
+        '. Koreksi hanya dapat dilakukan Superadmin dengan membuka kembali.</div>'
+      : '') +
+    '<div class="card">' +
+      '<h2 class="card-title">3 · Ringkasan Penilaian</h2>' +
+      '<div class="gw-sum-total"><span>Nilai akhir (bobot rata-rata soal bernilai)</span>' +
+        '<b id="gw-total">' + (totVal != null ? totVal : '—') + '</b></div>' +
+      catRows +
+      ((notSelected.length && !isFinal)
+        ? '<p class="muted small">Catatan: ' + notSelected.length + ' soal aktif tidak Anda pilih dan tidak ikut ' +
+          'dihitung dalam nilai akhir Anda. Pastikan set soal Anda sama dengan pewawancara lain agar nilai ' +
+          'dapat diperbandingkan (disarankan Set Inti).</p>'
+        : '') +
+      (isFinal ? '' : missingBlock) +
+      (isFinal
+        ? '<div class="detail-meta"><p><span>Rekomendasi Anda:</span> <b>' +
+          (GW.data.session.recommendation === 'lulus' ? 'LULUS' : 'TIDAK LULUS') + '</b></p>' +
+          '<p><span>Catatan umum:</span> ' + esc(GW.data.session.notes || '—') + '</p></div>'
+        : '<div class="field field-full"><label for="gw-notes">Catatan / Rekomendasi Umum</label>' +
+          '<textarea id="gw-notes" rows="3" maxlength="2000" ' +
+          'placeholder="Kesimpulan wawancara, kelebihan, kekurangan…">' + esc(GW.notes) + '</textarea></div>' +
+          '<div class="field"><label for="gw-rec">Rekomendasi Akhir <span class="req">*</span></label>' +
+          '<select id="gw-rec">' +
+            '<option value="">— Pilih —</option>' +
+            '<option value="lulus"' + (recVal === 'lulus' ? ' selected' : '') + '>Lulus</option>' +
+            '<option value="tidak_lulus"' + (recVal === 'tidak_lulus' ? ' selected' : '') + '>Tidak Lulus</option>' +
+          '</select>' +
+          (sugRec ? '<p class="hint">Saran sistem berdasarkan nilai akhir ≥ 75: <b>' +
+            (sugRec === 'lulus' ? 'Lulus' : 'Tidak Lulus') + '</b>. Keputusan tetap milik Anda.</p>' : '') +
+          '</div>' +
+          '<div class="form-foot gw-foot">' +
+            '<button type="button" class="btn btn-outline" id="gw-edit">' + icon('edit', 15) + ' Perbaiki Nilai</button>' +
+            '<button type="button" class="btn btn-outline" id="gw-save-draft">' + icon('clock', 15) + ' Simpan Sementara</button>' +
+            '<button type="button" class="btn btn-success" id="gw-finalize">' + icon('check', 15) + ' Finalisasi Penilaian</button>' +
+          '</div>') +
+    '</div>';
+
+  $('#gw-back').addEventListener('click', gwLeave);
+  if (isFinal) return;
+
+  $('#gw-notes').addEventListener('input', e => { GW.notes = e.target.value; gwQueueSave(); });
+  $('#gw-rec').addEventListener('change', e => { GW.rec = e.target.value; gwQueueSave(); });
+  $$('.gw-miss-opt').forEach(btn => btn.addEventListener('click', () => {
+    const parts = btn.dataset.gwmiss.split('|');
+    const qid = parts[0];
+    const q = qs.find(x => x.id === qid);
+    const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
+      ? q.rubric_options : gwRubricFor(q);
+    const o = opts[Number(parts[1])];
+    GW.answers[qid] = { score: o.score, note: (GW.answers[qid] && GW.answers[qid].note) || '' };
+    if (!GW.order.includes(qid)) GW.order.push(qid);
+    gwQueueSave();
+    toast('Nilai ' + o.score + ' (' + o.label + ') tercatat.', 'success');
+    gwRenderRingkas();
+  }));
+  $('#gw-edit').addEventListener('click', () => { GW.step = 'pilih'; gwRender(); });
+  $('#gw-save-draft').addEventListener('click', async () => {
+    const btn = $('#gw-save-draft');
+    btn.disabled = true;
+    await gwFlushSave(false);
+    toast('Simpan sementara berhasil (' + Object.keys(GW.answers).length + ' nilai). Lanjutkan kapan saja.', 'success');
+    btn.disabled = false;
+    gwSaveStatus('ok');
+  });
+  $('#gw-finalize').addEventListener('click', () => {
+    const miss = GW.order.filter(id => !(GW.answers[id] && GW.answers[id].score != null));
+    if (miss.length) {
+      toast('Masih ada ' + miss.length + ' soal terpilih yang belum bernilai. Lengkapi dulu.', 'error');
+      return;
+    }
+    if (!$('#gw-rec').value) { toast('Pilih rekomendasi akhir (Lulus / Tidak Lulus).', 'error'); return; }
+    const extra = notSelected.length
+      ? ' Perhatian: ' + notSelected.length + ' soal aktif tidak dinilai dan tidak ikut dalam nilai akhir Anda.'
+      : '';
+    confirmDialog({
+      title: 'Finalisasi Penilaian',
+      message: 'Finalisasi akan <b>MENGUNCI</b> nilai (' + allEntries.length + ' soal dinilai), catatan, dan ' +
+        'rekomendasi Anda untuk pelamar ini. Setelah final, hanya Superadmin yang dapat membuka kembali.' + extra,
+      okLabel: 'Ya, Finalisasi',
+      onOk: async () => {
+        try {
+          await gwFlushSave(false);
+          const res = await API.finalizeSession(GW.pid, GW.notes.trim(), $('#gw-rec').value);
+          GW.data.session = res.session || { status: 'final', finalized_at: new Date().toISOString(), recommendation: $('#gw-rec').value, notes: GW.notes };
+          toast('Penilaian DIFINALISASI dan terkunci. Nilai akhir Anda: ' + res.total, 'success');
+          gwRenderRingkas();
+        } catch (err) {
+          toast(err.message || 'Gagal finalisasi.', 'error');
+        }
+      },
+    });
+  });
+}
+
+function gwRender() {
+  if (!GW) return;
+  if (GW.step === 'pilih') return gwRenderPilih();
+  if (GW.step === 'isi') return gwRenderIsi();
+  return gwRenderRingkas();
+}
 
 /* ==== BAGIAN 4 ==== */
 

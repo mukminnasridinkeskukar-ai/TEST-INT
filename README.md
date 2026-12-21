@@ -293,6 +293,35 @@ penilaian ketiga pewawancara tersimpan terpisah dan tidak saling terlihat.
   (tercatat di kolom `reopened_*` dan audit log); skor pewawancara dipertahankan
   sebagai draft untuk dikoreksi lalu difinalisasi ulang.
 
+### Wawancara Terpandu — penilaian cepat pilih-opsi (modul penilaian mudah)
+
+Alur menilai yang lebih ringan, diakses dari tombol **Wawancara Terpandu** pada
+menu **Peserta Tes** (atau tombol **Terpandu** pada menu Penilaian Wawancara):
+
+1. **Pilih soal** — preset **Set Inti** (16 soal: 1 soal terbaik per kategori
+   KAT-01..KAT-15 + soal khusus profesi pelamar) atau **Semua Soal Aktif**;
+   boleh juga centang sendiri. Urutan sesi disusun mengalir dalam 6 tahap:
+   Pembukaan → Motivasi/Komunikasi → Kompetensi Profesi → Pemecahan Masalah →
+   Sikap Kerja → Penutup.
+2. **Sesi terpandu** — satu pertanyaan per layar beserta indikator jawaban;
+   pewawancara cukup memilih **1 dari 5 opsi rubrik** (Sangat Baik 95, Baik 85,
+   Cukup 75, Kurang 65, Sangat Kurang 50 — deskripsi opsi disesuaikan indikator
+   tiap soal, tersimpan di kolom `questions.rubric_options` dan dibuat oleh
+   `migrations/003_rubric_terpandu.sql`). Nilai ditetapkan otomatis dan
+   **tersimpan otomatis** (debounce 1,2 detik, indikator "Tersimpan HH:MM").
+3. **Ringkasan & finalisasi** — subtotal per kategori, nilai akhir pratinjau,
+   rekomendasi disarankan otomatis (≥ 75 → Lulus, tetap bisa diubah), daftar
+   soal yang belum bernilai dapat diisi langsung dari halaman ringkasan, lalu
+   **Simpan Sementara** atau **Finalisasi** (konfirmasi + kunci).
+- Penyimpanan memakai `saveScoreDraft` / `finalizeSession` yang sama dengan
+  form klasik → tabel, anti-duplikasi, audit log, dan sinkronisasi hasil
+  identik. Finalisasi kini menerima **set soal pilihan pewawancara** (minimal
+  1 soal bernilai); total dihitung dari soal yang dinilai, sehingga form
+  klasik (wajib semua soal) dan mode terpandu (boleh set inti) bisa
+  dipakai bergantian oleh pewawancara yang berbeda.
+- Rubrik juga tersedia untuk **penilaian final (read-only)** dan tampilan
+  ponsel (tanpa scroll horizontal pada lebar 390 px).
+
 ## Deploy ke GitHub Pages
 
 1. Buat repository GitHub, mis. `test-int`.
