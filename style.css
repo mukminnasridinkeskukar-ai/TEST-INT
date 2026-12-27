@@ -870,191 +870,55 @@ input, select, textarea { font-family: inherit; }
   .pform-photo-box { width: 120px; }
 }
 
-/* ===================== PENILAIAN WAWANCARA MULTI-PEWAWANCARA ===================== */
-
-/* Varian banner baru */
-.banner-blue  { background: #DBEAFE; color: #1D4ED8; border: 1px solid #93C5FD; }
-.banner-green { background: #D1FAE5; color: #065F46; border: 1px solid #6EE7B7; }
-
-/* Ikon statistik abu-abu */
-.si-gray { background: linear-gradient(135deg, #94A3B8, #64748B); }
-
-/* Form penilaian per kategori */
-.iw-cat { margin-bottom: 14px; }
-.iw-cat-title { font-size: 0.98rem; font-weight: 800; color: var(--navy-800); margin: 0; }
-.iw-cat-sum { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
-.iw-row { border-top: 1px dashed var(--line); padding: 12px 0 4px; }
-.iw-row:first-of-type { border-top: 0; }
-.iw-main { display: flex; gap: 12px; align-items: flex-start; }
-.iw-no { flex: none; width: 44px; font-weight: 800; color: var(--navy-600); font-size: 0.85rem; padding-top: 3px; }
-.iw-text { flex: 1; min-width: 0; }
-.iw-text p { margin: 0 0 6px; }
-.iw-ind { font-size: 0.78rem !important; color: var(--muted); }
-.iw-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
-.iw-inputs { flex: none; display: flex; flex-direction: column; gap: 6px; width: 260px; }
-.iw-score { width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
-.iw-note { width: 100%; font-size: 0.82rem; }
-.iw-summary .iw-total { font-size: 1.05rem; font-weight: 700; color: var(--navy-900); }
-.iw-total b { font-size: 1.3rem; color: var(--green-600); }
-
-/* Chip anggota panel */
-.panel-chips { display: flex; flex-direction: column; gap: 6px; min-width: 200px; }
-.panel-member {
-  display: inline-flex; align-items: center; gap: 7px;
-  border: 1px solid var(--line); border-radius: 999px;
-  padding: 4px 10px; font-size: 0.8rem; background: #fff; max-width: 100%;
-}
-.panel-member .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.pm-final { border-color: #A7F3D0; background: #F0FDF6; }
-.pm-final .dot { background: var(--green-500); box-shadow: 0 0 0 3px #D1FAE5; }
-.pm-draft { border-color: #FCD34D; background: #FFFBEB; }
-.pm-draft .dot { background: var(--orange-500); box-shadow: 0 0 0 3px #FEF3C7; }
-.pm-empty .dot { background: #B6C2D4; }
-.pm-name { font-weight: 700; color: var(--navy-800); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pm-val { font-size: 0.72rem; color: var(--muted); font-weight: 600; flex: none; }
-
-/* Sel anggota pada rekap */
-.rk-member { font-weight: 600; font-size: 0.85rem; line-height: 1.3; }
-.rk-member div { font-size: 0.85rem; color: var(--navy-700); }
-
-/* Checkbox inline & pasangan rentang */
-.check-wrap { display: flex; flex-wrap: wrap; gap: 6px 14px; }
-.check-inline {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 0.84rem; color: var(--navy-800);
-  background: var(--navy-50); border: 1px solid var(--line);
-  border-radius: 999px; padding: 5px 12px; cursor: pointer;
-}
-.check-inline:has(input:checked) { border-color: var(--green-500); background: #F0FDF6; font-weight: 700; }
-.range-pair { display: flex; align-items: center; gap: 8px; }
-.range-pair input { width: 100%; }
-
-/* Responsif form penilaian & rekap pada tablet/ponsel */
-@media (max-width: 720px) {
-  .iw-main { flex-direction: column; gap: 8px; }
-  .iw-no { width: auto; }
-  .iw-inputs { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; }
-  .iw-score { width: 110px; }
-  .iw-note { flex: 1; min-width: 150px; }
-  .iw-cat-sum { justify-content: flex-start; }
-  .panel-chips { flex-direction: column; }
-  .range-pair { flex-wrap: nowrap; }
-}
-
-/* ============================================================
-   MODE WAWANCARA TERPANDU (gw-*) — pilih soal → pilih opsi rubrik
-   → nilai otomatis → ringkasan. Responsif hingga layar 360px.
-   ============================================================ */
-
-/* --- Langkah 1: pilih soal --- */
-.gw-preset-card { margin-bottom: 14px; }
-.gw-preset-row {
-  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-  margin: 10px 0 4px;
-}
-.gw-stage-card { margin-bottom: 12px; }
-.gw-stage-name { font-size: 15px; font-weight: 700; color: var(--navy-800); }
-.gw-pick-row {
-  display: flex; align-items: flex-start; gap: 10px;
-  padding: 9px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
-  margin-top: 8px; cursor: pointer; background: #FFF; line-height: 1.45;
-}
-.gw-pick-row:hover { border-color: var(--navy-600); }
-.gw-pick-row:has(input:checked) { border-color: var(--green-500); background: #F0FDF6; }
-.gw-pick-row input[type="checkbox"] { margin-top: 3px; flex: none; }
-.gw-pick-txt { flex: 1; min-width: 0; font-size: 13.5px; color: var(--text); display: grid; gap: 2px; }
-.gw-pick-cat { font-size: 11px; font-weight: 700; color: var(--navy-600); text-transform: uppercase; letter-spacing: .04em; }
-
-/* --- Langkah 2: sesi terpandu --- */
-.gw-run-card { max-width: 780px; }
-.gw-run-top {
-  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 10px;
-}
-.gw-prog-label { font-size: 13px; color: var(--muted); }
-.gw-savestatus { font-size: 12px; color: var(--muted); margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
-.gw-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-.gw-dot-ok   { background: var(--green-500); }
-.gw-dot-wait { background: var(--orange-500); animation: gwPulse 1s infinite alternate; }
-.gw-dot-err  { background: var(--red-600); }
-@keyframes gwPulse { from { opacity: .35; } to { opacity: 1; } }
-.gw-progress {
-  height: 8px; background: var(--navy-50); border-radius: 99px; overflow: hidden; margin-bottom: 12px;
-}
-.gw-progress span {
-  display: block; height: 100%; width: 0;
-  background: linear-gradient(90deg, var(--navy-600), var(--green-500));
-  transition: width .35s ease;
-}
-.gw-dots { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
-.gw-dot-btn {
-  min-width: 30px; height: 30px; padding: 0 6px; border-radius: 8px;
-  border: 1px solid var(--line); background: #FFF; color: var(--muted);
-  font-size: 12px; font-weight: 700; cursor: pointer;
-}
-.gw-dot-btn.done { background: var(--green-100); border-color: var(--green-500); color: var(--green-600); }
-.gw-dot-btn.cur  { background: var(--navy-800); border-color: var(--navy-800); color: #FFF; }
-.gw-qblock {
-  background: var(--navy-50); border: 1px solid var(--navy-100); border-radius: var(--radius-sm);
-  padding: 16px 18px; margin-bottom: 14px;
-}
-.gw-qtext { font-size: 17px; font-weight: 700; color: var(--navy-900); line-height: 1.5; }
-.gw-qind { margin-top: 8px; font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: baseline; }
-.gw-choose { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
-.gw-opts { display: grid; gap: 8px; }
-.gw-opt {
-  text-align: left; width: 100%; background: #FFF; border: 1.5px solid var(--line);
-  border-radius: var(--radius-sm); padding: 11px 14px; cursor: pointer;
-  display: grid; gap: 4px; transition: border-color .15s, background .15s, transform .08s;
-}
-.gw-opt:hover { border-color: var(--navy-600); }
-.gw-opt:active { transform: scale(.995); }
-.gw-opt-head { display: flex; align-items: center; gap: 10px; }
-.gw-opt-label { font-weight: 700; font-size: 14px; color: var(--navy-800); flex: 1; }
-.gw-opt-score {
-  font-size: 12px; font-weight: 800; color: var(--navy-600);
-  background: var(--navy-50); border-radius: 99px; padding: 2px 10px;
-}
-.gw-opt-desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
-.gw-opt.sel {
-  border-color: var(--green-600); background: #F0FDF6;
-  box-shadow: 0 0 0 1px var(--green-600) inset;
-}
-.gw-opt.sel .gw-opt-score { background: var(--green-100); color: var(--green-600); }
-.gw-note-field { margin-top: 12px; }
-.gw-foot { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 6px; }
-.gw-foot .btn-outline:first-child { margin-right: auto; }
-.btn-loading { opacity: .75; pointer-events: none; }
-
-/* --- Langkah 3: ringkasan --- */
-.gw-sum-total {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  background: var(--navy-800); color: #FFF; border-radius: var(--radius-sm);
-  padding: 14px 18px; margin-bottom: 12px; font-size: 13.5px;
-}
-.gw-sum-total b { font-size: 26px; font-weight: 800; }
-.gw-sum-row {
-  display: flex; align-items: center; gap: 10px; padding: 9px 4px;
-  border-bottom: 1px solid var(--line);
-}
-.gw-sum-row:last-of-type { border-bottom: 0; }
-.gw-sum-cat { flex: 1; font-size: 13.5px; color: var(--text); min-width: 0; }
-.gw-sum-val { font-size: 15px; color: var(--navy-800); }
-.gw-miss-card { margin-top: 14px; border: 1px solid var(--orange-500); background: #FFFBEB; }
-.gw-miss-item { margin-top: 10px; }
-.gw-miss-q { font-size: 13.5px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
-.gw-miss-opts { display: flex; flex-wrap: wrap; gap: 6px; }
-.gw-miss-opt {
-  border: 1px solid var(--line); background: #FFF; border-radius: 99px;
-  padding: 5px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; color: var(--text);
-}
-.gw-miss-opt:hover { border-color: var(--green-600); color: var(--green-600); }
-
+/* ==========================================================================
+   UPLOAD MASSAL PROFIL PELAMAR (CSV) + FOTO MASSAL (ZIP) — khusus Superadmin
+   ========================================================================== */
+.imp-steps { margin: 0; padding-left: 20px; font-size: 13px; color: var(--text); line-height: 1.7; }
+.imp-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+.imp-alert { background: var(--red-100, #FEE2E2); color: #991B1B; border-radius: 8px; padding: 10px 14px; font-size: 13.5px; margin: 10px 0; }
+.imp-alert.imp-ok { background: var(--green-100, #DCFCE7); color: var(--green-600, #15803D); }
+.imp-preview { max-height: 320px; overflow: auto; margin-top: 8px; }
+.imp-preview th { position: sticky; top: 0; background: #F1F5F9; z-index: 1; }
+.imp-preview td { vertical-align: top; }
+.imp-preview tr.imp-bad td { background: #FEF2F2; }
+.imp-preview .imp-reason { max-width: 340px; white-space: normal; font-size: 12.5px; color: var(--text-2, #475569); }
+.imp-check { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.imp-check input { width: auto; }
+.modal .grid-stats { margin-bottom: 12px; }
+.modal .stat-card { padding: 12px 14px; }
 @media (max-width: 640px) {
-  .gw-qtext { font-size: 15.5px; }
-  .gw-opt { padding: 10px 12px; }
-  .gw-opt-desc { font-size: 12px; }
-  .gw-savestatus { margin-left: 0; width: 100%; }
-  .gw-foot .btn { flex: 1 1 auto; }
-  .gw-sum-total b { font-size: 22px; }
+  .modal .grid-stats { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .imp-preview .imp-reason { max-width: none; }
 }
-.gw-banner-left { text-align: left; }
+
+/* ==========================================================================
+   PENILAIAN WAWANCARA (instrumen 25 soal, skala 10-100) + INSTRUMEN BAKU
+   ========================================================================== */
+.instr-group { margin: 18px 0; }
+.instr-group-title { font-size: 15px; font-weight: 800; color: var(--navy-600, #194A86); margin: 0 0 10px; padding: 8px 12px; background: #F1F5F9; border-left: 4px solid var(--navy-600, #194A86); border-radius: 6px; }
+.instr-card { background: #fff; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+.instr-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.instr-q { margin: 8px 0 4px; font-weight: 600; line-height: 1.55; }
+.score-summary-card { background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 14px 16px; margin: 14px 0; position: sticky; top: 8px; z-index: 5; box-shadow: 0 2px 10px rgba(15,23,42,.06); }
+.progress-line { height: 10px; background: #E2E8F0; border-radius: 999px; overflow: hidden; margin-top: 6px; }
+.progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--navy-600, #194A86), #2E7BD6); border-radius: 999px; transition: width .25s ease; }
+.score-row { display: flex; gap: 14px; background: #fff; border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; flex-wrap: wrap; }
+.score-row .sr-text { flex: 1 1 320px; }
+.score-row .sr-score { flex: 1 1 340px; }
+.score-choices { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.score-btn { min-width: 46px; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; background: #F8FAFC; font-weight: 700; font-size: 13.5px; cursor: pointer; color: var(--text, #0F172A); transition: all .12s ease; }
+.score-btn:hover:not(:disabled) { border-color: var(--navy-600, #194A86); background: #EFF6FF; }
+.score-btn.selected { background: var(--navy-600, #194A86); border-color: var(--navy-600, #194A86); color: #fff; }
+.score-btn:disabled { opacity: .45; cursor: not-allowed; }
+.rubric { margin-top: 4px; }
+.rubric summary { cursor: pointer; font-size: 12.5px; color: var(--navy-600, #194A86); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.rubric .table-wrap { margin-top: 8px; max-height: 240px; }
+.rub-table td { font-size: 12.5px; line-height: 1.5; vertical-align: top; }
+.rub-band { white-space: nowrap; font-weight: 700; width: 170px; background: #F8FAFC; }
+.pen-others { font-size: 12px; color: #475569; }
+@media (max-width: 640px) {
+  .score-row { flex-direction: column; }
+  .score-btn { min-width: 42px; padding: 8px 8px; }
+  .score-summary-card { position: static; }
+  .rub-band { width: 120px; font-size: 11.5px; }
+}

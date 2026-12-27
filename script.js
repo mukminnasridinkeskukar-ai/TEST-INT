@@ -319,6 +319,38 @@ const DDL_STATEMENTS = [
   expires_at TIMESTAMPTZ NOT NULL
 )`,
 
+  // ==================== PENILAIAN WAWANCARA (instrumen v2, skala 10-100) ====================
+  // Satu baris per (peserta, pewawancara, pertanyaan): nilai individual setiap
+  // pertanyaan, tersimpan berdasarkan ID peserta + ID pewawancara + ID pertanyaan.
+  // UNIQUE tiga kolom mencegah duplikasi penilaian; penilaian antarpewawancara
+  // tetap independen karena pewawancara adalah bagian dari kunci. CHECK memaksa
+  // hanya nilai 10..100 yang dapat masuk database (server-side hard validation).
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_scores (
+  id TEXT PRIMARY KEY,
+  participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  interviewer_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  question_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.questions(id) ON DELETE CASCADE,
+  score INTEGER NOT NULL CHECK (score >= 10 AND score <= 100),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (participant_id, interviewer_id, question_id)
+)`,
+
+  // Satu baris per (peserta, pewawancara): status penilaian (draft/final),
+  // waktu finalisasi, dan catatan pewawancara. Finalisasi hanya sah bila
+  // seluruh 25 pertanyaan telah bernilai (divalidasi di lapisan API).
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_assessments (
+  id TEXT PRIMARY KEY,
+  participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  interviewer_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','final')),
+  finalized_at TIMESTAMPTZ,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (participant_id, interviewer_id)
+)`,
+
   `CREATE INDEX IF NOT EXISTS ti_eua_examiner ON ${DB_SCHEMA}.examiner_unit_assignments(examiner_id)`,
   `CREATE INDEX IF NOT EXISTS ti_eua_unit ON ${DB_SCHEMA}.examiner_unit_assignments(unit_id)`,
   `CREATE INDEX IF NOT EXISTS ti_aua_applicant ON ${DB_SCHEMA}.applicant_unit_assignments(applicant_id)`,
@@ -326,132 +358,9 @@ const DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS ti_aprof_applicant ON ${DB_SCHEMA}.applicant_profiles(applicant_id)`,
   `CREATE INDEX IF NOT EXISTS ti_aprof_formasi ON ${DB_SCHEMA}.applicant_profiles(kode_formasi)`,
   `CREATE INDEX IF NOT EXISTS ti_audit_time ON ${DB_SCHEMA}.audit_log(created_at DESC)`,
-
-  // ---- PENILAIAN WAWANCARA MULTI-PEWAWANCARA --------------------------------
-  // Master kategori pertanyaan (dikelola Superadmin pada Kelola Pertanyaan).
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.question_categories (
-  id            TEXT PRIMARY KEY,
-  code          TEXT NOT NULL UNIQUE,
-  name          TEXT NOT NULL UNIQUE,
-  description   TEXT NOT NULL DEFAULT '',
-  display_order INTEGER NOT NULL DEFAULT 0,
-  is_active     BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-)`,
-
-  // Perluasan tabel questions yang sudah ada (tanpa duplikasi tabel): kolom
-  // lama tetap dipakai; kolom `category` tetap berisi NAMA kategori agar
-  // seluruh fitur lama tetap berjalan; category_id menghubungkan master.
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS category_id TEXT`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS code TEXT`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT ''`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS weight NUMERIC(6,2) NOT NULL DEFAULT 1`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS min_score INTEGER NOT NULL DEFAULT 0`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS max_score INTEGER NOT NULL DEFAULT 100`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS display_order INTEGER NOT NULL DEFAULT 0`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS target_professions TEXT[] NOT NULL DEFAULT '{}'`,
-  // Opsi rubrik mode wawancara terpandu: [{label, desc, score}, ...] — 5 opsi
-  // dari terbaik ke terlemah; '[]' = belum ada rubrik khusus (pakai fallback).
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS rubric_options JSONB NOT NULL DEFAULT '[]'`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE`,
-  `ALTER TABLE ${DB_SCHEMA}.questions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
-
-  `DO $tiqcols$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tiq_code_unique') THEN
-    ALTER TABLE ${DB_SCHEMA}.questions ADD CONSTRAINT tiq_code_unique UNIQUE (code);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tiq_category_fk') THEN
-    ALTER TABLE ${DB_SCHEMA}.questions ADD CONSTRAINT tiq_category_fk
-      FOREIGN KEY (category_id) REFERENCES ${DB_SCHEMA}.question_categories(id) ON DELETE RESTRICT;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tiq_weight_ck') THEN
-    ALTER TABLE ${DB_SCHEMA}.questions ADD CONSTRAINT tiq_weight_ck CHECK (weight >= 0);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tiq_range_ck') THEN
-    ALTER TABLE ${DB_SCHEMA}.questions ADD CONSTRAINT tiq_range_ck CHECK (max_score >= min_score);
-  END IF;
-END $tiqcols$`,
-
-  // Panel pewawancara per pelamar — maksimal 3 pewawancara per pelamar.
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interviewer_panel (
-  id           TEXT PRIMARY KEY,
-  applicant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  examiner_id  TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  assigned_by  TEXT REFERENCES ${DB_SCHEMA}.users(id) ON DELETE SET NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (applicant_id, examiner_id)
-)`,
-
-  `CREATE OR REPLACE FUNCTION ${DB_SCHEMA}.fn_panel_max3() RETURNS trigger AS $tipanel$
-BEGIN
-  IF NEW.applicant_id IS NULL OR NEW.examiner_id IS NULL THEN
-    RAISE EXCEPTION 'Panel pewawancara wajib mengisi applicant_id dan examiner_id.';
-  END IF;
-  IF (SELECT count(*)::int FROM ${DB_SCHEMA}.interviewer_panel
-      WHERE applicant_id = NEW.applicant_id) >= 3
-     AND NOT EXISTS (SELECT 1 FROM ${DB_SCHEMA}.interviewer_panel
-                     WHERE applicant_id = NEW.applicant_id
-                       AND examiner_id  = NEW.examiner_id) THEN
-    RAISE EXCEPTION 'Satu pelamar maksimal ditugaskan kepada 3 pewawancara.';
-  END IF;
-  RETURN NEW;
-END $tipanel$ LANGUAGE plpgsql`,
-
-  `DROP TRIGGER IF EXISTS trg_panel_max3 ON ${DB_SCHEMA}.interviewer_panel`,
-
-  `CREATE TRIGGER trg_panel_max3
-  BEFORE INSERT OR UPDATE OF applicant_id, examiner_id
-  ON ${DB_SCHEMA}.interviewer_panel
-  FOR EACH ROW EXECUTE FUNCTION ${DB_SCHEMA}.fn_panel_max3()`,
-
-  // Sesi penilaian per (pelamar × pewawancara): tepat satu baris per pewawancara
-  // untuk satu pelamar → penilaian ketiga pewawancara tersimpan terpisah.
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_sessions (
-  id             TEXT PRIMARY KEY,
-  applicant_id   TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  examiner_id    TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  status         TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','final')),
-  notes          TEXT NOT NULL DEFAULT '',
-  recommendation TEXT CHECK (recommendation IS NULL OR recommendation IN ('lulus','tidak_lulus')),
-  total_score    NUMERIC(6,2),
-  weight_sum     NUMERIC(9,2),
-  finalized_at   TIMESTAMPTZ,
-  reopened_by    TEXT REFERENCES ${DB_SCHEMA}.users(id) ON DELETE SET NULL,
-  reopened_at    TIMESTAMPTZ,
-  reopen_reason  TEXT NOT NULL DEFAULT '',
-  reopen_count   INTEGER NOT NULL DEFAULT 0,
-  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (applicant_id, examiner_id)
-)`,
-
-  // Detail skor per (pelamar × pewawancara × pertanyaan) — UNIQUE mencegah
-  // duplikasi saat refresh / login ulang (upsert ON CONFLICT).
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_scores (
-  id           TEXT PRIMARY KEY,
-  session_id   TEXT REFERENCES ${DB_SCHEMA}.interview_sessions(id) ON DELETE CASCADE,
-  applicant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  examiner_id  TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
-  question_id  TEXT NOT NULL REFERENCES ${DB_SCHEMA}.questions(id) ON DELETE CASCADE,
-  score        NUMERIC(6,2) NOT NULL,
-  note         TEXT NOT NULL DEFAULT '',
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (applicant_id, examiner_id, question_id)
-)`,
-
-  `CREATE INDEX IF NOT EXISTS tiq_category  ON ${DB_SCHEMA}.questions(category_id)`,
-  `CREATE INDEX IF NOT EXISTS tiq_active    ON ${DB_SCHEMA}.questions(is_active)`,
-  `CREATE INDEX IF NOT EXISTS ti_panel_apl  ON ${DB_SCHEMA}.interviewer_panel(applicant_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_panel_ex   ON ${DB_SCHEMA}.interviewer_panel(examiner_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_sess_apl   ON ${DB_SCHEMA}.interview_sessions(applicant_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_sess_ex    ON ${DB_SCHEMA}.interview_sessions(examiner_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_sess_st    ON ${DB_SCHEMA}.interview_sessions(status)`,
-  `CREATE INDEX IF NOT EXISTS ti_score_apl  ON ${DB_SCHEMA}.interview_scores(applicant_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_score_ex   ON ${DB_SCHEMA}.interview_scores(examiner_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_score_q    ON ${DB_SCHEMA}.interview_scores(question_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_iscore_pq ON ${DB_SCHEMA}.interview_scores(participant_id, interviewer_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_iscore_q ON ${DB_SCHEMA}.interview_scores(question_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_iasmt_pq ON ${DB_SCHEMA}.interview_assessments(participant_id, interviewer_id)`,
 ];
 
 // Tanggal relatif (ISO) untuk data dummy
@@ -475,18 +384,267 @@ const SEED_USERS = [
     initialsAvatarURI('Dewi Lestari', '#0E7C5A'), true, 8, 0],
 ];
 
-const SEED_QUESTIONS = [
-  ['q-1', 'Ceritakan secara singkat tentang diri Anda dan latar belakang Anda.', 'Umum'],
-  ['q-2', 'Mengapa Anda tertarik mengikuti proses seleksi / tes wawancara ini?', 'Motivasi'],
-  ['q-3', 'Jelaskan kelebihan dan kekurangan pribadi Anda beserta cara mengatasinya.', 'Umum'],
-  ['q-4', 'Bagaimana cara Anda menangani konflik atau perbedaan pendapat dalam tim?', 'Kepemimpinan'],
-  ['q-5', 'Deskripsikan proyek atau pekerjaan paling menantang yang pernah Anda selesaikan.', 'Teknis'],
-  ['q-6', 'Bagaimana cara Anda menjelaskan sebuah ide yang kompleks kepada orang yang awam?', 'Komunikasi'],
-  ['q-7', 'Di mana Anda melihat diri Anda lima tahun ke depan?', 'Motivasi'],
-  ['q-8', 'Bagaimana Anda memprioritaskan pekerjaan ketika beberapa deadline berdekatan?', 'Umum'],
-  ['q-9', 'Beri contoh pengalaman Anda memimpin sebuah kelompok mencapai tujuan bersama.', 'Kepemimpinan'],
-  ['q-10', 'Apa yang Anda ketahui tentang posisi yang Anda lamar saat ini?', 'Teknis'],
+/* ==================== INSTRUMEN WAWANCARA TERSTANDARDISASI (25 SOAL) ====================
+   Instrumen baru versi 2 (menggantikan seluruh 10 soal lama q-1..q-10).
+   Penyusunan berdasarkan sintesis pedoman resmi (bukan format baku nasional):
+   - UU No. 17 Tahun 2023 tentang Kesehatan (peraturan.bpk.go.id/Details/258028)
+   - Permenkes No. 36 Tahun 2012 tentang Hak dan Kewajiban Pasien (jdih.kemkes.go.id)
+   - Permenkes No. 24 Tahun 2022 tentang Rekam Medis (peraturan.bpk.go.id/Details/245544)
+   - Permenkes No. 35 Tahun 2016 tentang Peningkatan Mutu Pelayanan Kesehatan
+   - Permenkes No. 34 Tahun 2022 tentang Akreditasi Puskesmas, Klinik, Laboratorium
+     Kesehatan, Unit Transfusi Darah (peraturan.bpk.go.id/Details/245554)
+   - Permenkes No. 30 Tahun 2019 tentang Akreditasi Rumah Sakit (keselamatan pasien)
+   - KMK HK.01.07/MENKES/425/2020 tentang Penetapan Standar Kompetensi Perawat
+     Indonesia (jdih.kemkes.go.id) + SKP profesi lain sebagai acuan teknis
+   - Kerangka seleksi kompetensi teknis, manajerial, dan sosial kultural PPPK
+     (pedoman seleksi PPPK, Kementerian PANRB/Kemenkes — menpan.go.id, casn.kemkes.go.id)
+   - Praktik wawancara rekrutmen tenaga kesehatan (PPNI dan fasilitas pemerintah)
+   Struktur: 5 kelompok A-E (umum → spesifik), 25 soal, rubrik 5 rentang per soal.
+   Skala penilaian 10-100 (kelipatan 10); kategori otomatis per rentang. */
+const INSTRUMEN_25 = [
+  { id: 'iw-01', kelompok: 'A', aspek: 'Motivasi bekerja',
+    teks: 'Ceritakan alasan Anda memilih bekerja sebagai tenaga medis/tenaga kesehatan di fasilitas pelayanan kesehatan pemerintah, dan apa yang menjaga komitmen Anda dalam profesi ini.',
+    rubrik: {
+      '10-29': 'Motivasi tidak jelas atau berorientasi semata keuntungan pribadi; tidak ada kaitan dengan nilai pelayanan kesehatan.',
+      '30-49': 'Motivasi umum dan dangkal (mis. sekadar mencari pekerjaan); tidak memahami konteks pelayanan kesehatan pemerintah.',
+      '50-69': 'Motivasi cukup jelas dan berkaitan dengan profesi, tetapi argumentasi terbatas dan belum mengaitkan dengan pelayanan publik.',
+      '70-89': 'Motivasi jelas dan selaras nilai pelayanan kesehatan masyarakat, disertai contoh pengalaman atau pemahaman konteks fasilitas pemerintah.',
+      '90-100': 'Motivasi kuat dan reflektif, selaras misi pelayanan kesehatan pemerintah; menyadari tantangan profesi dan menyebut komitmen jangka panjang dengan contoh konkret.',
+    } },
+  { id: 'iw-02', kelompok: 'A', aspek: 'Pemahaman tugas dan kewenangan profesi',
+    teks: 'Jelaskan tugas dan tanggung jawab utama tenaga medis/tenaga kesehatan sesuai profesi yang Anda lamar, serta batas-batas kewenangannya dalam pelayanan.',
+    rubrik: {
+      '10-29': 'Tidak memahami tugas pokok profesi yang dilamar; menyebut kewenangan di luar batas profesi.',
+      '30-49': 'Memahami sebagian kecil tugas; penjelasan tidak sistematis dan banyak yang tidak sesuai standar profesi.',
+      '50-69': 'Menyebutkan tugas pokok secara umum dengan tepat, tetapi belum menjelaskan batas kewenangan dan tanggung jawab terkait.',
+      '70-89': 'Menjelaskan tugas, tanggung jawab, dan batas kewenangan dengan tepat sesuai standar profesi.',
+      '90-100': 'Penjelasan lengkap dan sistematis: tugas-fungsi, batas kewenangan, tanggung jawab profesional, dan keterkaitannya dengan standar kompetensi/standar pelayanan profesi.',
+    } },
+  { id: 'iw-03', kelompok: 'A', aspek: 'Komitmen pelayanan kesehatan masyarakat',
+    teks: 'Bagaimana Anda menunjukkan komitmen terhadap pelayanan kesehatan masyarakat, misalnya ketika menghadapi beban kerja tinggi atau wilayah kerja yang luas?',
+    rubrik: {
+      '10-29': 'Tidak menunjukkan komitmen; memandang beban kerja atau wilayah luas semata sebagai penghalang tanpa solusi.',
+      '30-49': 'Komitmen bersifat normatif; belum menunjukkan langkah nyata menghadapi beban kerja tinggi.',
+      '50-69': 'Menunjukkan komitmen dengan langkah sederhana, tetapi strategi belum terukur dan belum menyebut prioritas pelayanan.',
+      '70-89': 'Menjelaskan komitmen disertai strategi konkret mengelola beban kerja dan menjangkau masyarakat.',
+      '90-100': 'Komitmen kuat disertai strategi komprehensif: prioritas pelayanan, pengorganisasian tugas, sinergi tim, dan pengalaman nyata menghadapi beban kerja atau wilayah luas.',
+    } },
+  { id: 'iw-04', kelompok: 'A', aspek: 'Pemahaman fasilitas pelayanan kesehatan pemerintah',
+    teks: 'Menurut Anda, apa perbedaan utama pelayanan kesehatan di fasilitas pemerintah (Dinas Kesehatan, Rumah Sakit, Puskesmas) dibandingkan fasilitas swasta, dan bagaimana Anda menyikapinya?',
+    rubrik: {
+      '10-29': 'Tidak memahami konteks fasilitas pemerintah; jawaban salah arah (mis. hanya soal gaji).',
+      '30-49': 'Menyebut satu-dua perbedaan permukaan tanpa memahami tujuan pelayanan publik.',
+      '50-69': 'Memahami perbedaan pokok (pelayanan publik, program pemerintah, administrasi), tetapi sikap belum operasional.',
+      '70-89': 'Menjelaskan perbedaan (orientasi publik, program pemerintah, standar pelayanan, administrasi) beserta sikap adaptif yang tepat.',
+      '90-100': 'Analisis komprehensif: orientasi pelayanan publik, standar dan akreditasi fasyankes pemerintah, program promotif-preventif-kuratif, etika ASN, disertai sikap profesional dan contoh nyata.',
+    } },
+  { id: 'iw-05', kelompok: 'A', aspek: 'Kesiapan penempatan kerja',
+    teks: 'Apakah Anda siap ditempatkan pada unit formasi sesuai kebutuhan instansi, termasuk penugasan di luar spesialisasi utama bila diperlukan? Jelaskan kesiapan dan batasannya.',
+    rubrik: {
+      '10-29': 'Menolak penempatan tanpa alasan profesional atau menuntut penempatan tertentu sebagai syarat mutlak.',
+      '30-49': 'Menyatakan siap tanpa memahami konsekuensi penempatan; batasan tidak dijelaskan.',
+      '50-69': 'Menyatakan kesiapan disertai kondisi, tetapi argumentasi belum mengaitkan dengan kebutuhan instansi.',
+      '70-89': 'Kesiapan jelas: memahami kebutuhan unit formasi, rencana penyesuaian kompetensi, dan batasan profesi dijelaskan secara wajar.',
+      '90-100': 'Kesiapan tinggi dan profesional: menerima penempatan sesuai kebutuhan instansi, strategi penyesuaian kompetensi jelas, mengakui batas kewenangan profesi secara tepat.',
+    } },
+  { id: 'iw-06', kelompok: 'B', aspek: 'Integritas dan kejujuran',
+    teks: 'Ceritakan pengalaman Anda menghadapi situasi yang menguji kejujuran dalam pekerjaan (misalnya kesalahan sendiri atau godaan memanipulasi data). Bagaimana Anda menanganinya?',
+    rubrik: {
+      '10-29': 'Menghindari pertanyaan, menormalisasi kebohongan, atau tidak mampu menyebut pengalaman dan sikap jujur.',
+      '30-49': 'Menyebut prinsip jujur secara normatif tanpa pengalaman nyata; penjelasan tidak meyakinkan.',
+      '50-69': 'Menyebut pengalaman dan sikap jujur secara umum, tetapi dampak dan tindak lanjut tidak dijelaskan.',
+      '70-89': 'Menjelaskan pengalaman nyata, keberanian mengakui kesalahan, dan tindak lanjut yang tepat sesuai aturan.',
+      '90-100': 'Pengalaman nyata mendalam: kejujuran proaktif, koreksi dampak, pelaporan sesuai mekanisme, dan upaya pencegahan agar tidak terulang.',
+    } },
+  { id: 'iw-07', kelompok: 'B', aspek: 'Etika profesi dan kode etik',
+    teks: 'Apa saja prinsip utama kode etik profesi Anda dan bagaimana penerapannya dalam pekerjaan sehari-hari?',
+    rubrik: {
+      '10-29': 'Tidak mengetahui keberadaan kode etik profesi; prinsip yang disebut bertentangan dengan etika profesi.',
+      '30-49': 'Mengetahui kode etik hanya secara umum; tidak mampu menyebut prinsip pokok profesi yang dilamar.',
+      '50-69': 'Menyebut beberapa prinsip kode etik dengan tepat, tetapi penerapan masih umum dan belum kontekstual.',
+      '70-89': 'Menyebut prinsip utama kode etik profesi dengan tepat disertai penerapan kontekstual dalam pelayanan.',
+      '90-100': 'Penguasaan kode etik mendalam (prinsip, mekanisme pelanggaran dan penyelesaiannya) serta penerapan konkret berbasis kasus nyata.',
+    } },
+  { id: 'iw-08', kelompok: 'B', aspek: 'Kerahasiaan data pasien',
+    teks: 'Bagaimana Anda menjaga kerahasiaan data dan rekam medis pasien, termasuk saat berkomunikasi dengan rekan kerja atau di media sosial?',
+    rubrik: {
+      '10-29': 'Tidak memahami kewajiban kerahasiaan; menganggap berbagi data pasien bebas.',
+      '30-49': 'Mengetahui kewajiban secara umum tetapi tidak memahami cakupannya (rekam medis digital, media sosial).',
+      '50-69': 'Menjelaskan prinsip kerahasiaan dengan tepat; contoh penerapan sehari-hari masih terbatas.',
+      '70-89': 'Menjelaskan kewajiban kerahasiaan sesuai regulasi (hak pasien/rekam medis) dengan contoh penerapan dan larangan nyata.',
+      '90-100': 'Pemahaman komprehensif: dasar regulasi kerahasiaan dan rekam medis, pengamanan data fisik-digital, risiko media sosial, dan mekanisme penanganan bila terjadi kebocoran.',
+    } },
+  { id: 'iw-09', kelompok: 'B', aspek: 'Disiplin, tanggung jawab, dan kepatuhan SOP',
+    teks: 'Bagaimana sikap Anda terhadap SOP dan aturan kerja, termasuk ketika SOP dianggap memperlambat pekerjaan dalam situasi sibuk?',
+    rubrik: {
+      '10-29': 'Meremehkan SOP; menyatakan akan melanggar prosedur demi kecepatan tanpa pertimbangan risiko.',
+      '30-49': 'Menyatakan patuh secara normatif; tidak mampu menjelaskan alasan SOP dan sikap saat situasi sibuk.',
+      '50-69': 'Menyatakan patuh dengan penjelasan dasar, tetapi strategi ketika SOP terasa memperlambat belum jelas.',
+      '70-89': 'Menjelaskan fungsi SOP sebagai penjamin mutu dan keselamatan, sikap patuh yang konsisten, dan jalur usulan perbaikan SOP bila diperlukan.',
+      '90-100': 'Sikap patuh dewasa: menegakkan SOP, memahami dasar standar di baliknya, mengusulkan perbaikan melalui mekanisme resmi, dan pengalaman nyata menjaga disiplin saat sibuk.',
+    } },
+  { id: 'iw-10', kelompok: 'B', aspek: 'Konflik kepentingan dan pelanggaran etika',
+    teks: 'Jika Anda melihat rekan kerja atau atasan melakukan pelanggaran etika atau mengabaikan keselamatan pasien, apa yang Anda lakukan?',
+    rubrik: {
+      '10-29': 'Menyatakan akan membiarkan atau ikut terlibat; tidak mengetahui mekanisme pelaporan.',
+      '30-49': 'Menyebut sikap menyesal secara umum tanpa langkah nyata; tidak berani bertindak karena takut konsekuensi.',
+      '50-69': 'Menyebut langkah awal (mengingatkan), tetapi tidak menjelaskan lanjutan bila pelanggaran berlanjut.',
+      '70-89': 'Menjelaskan eskalasi bertahap yang tepat: mengingatkan, melaporkan ke atasan atau komite etik, dan mendokumentasikan.',
+      '90-100': 'Penanganan ideal: mengamankan keselamatan pasien terlebih dahulu, komunikasi berjenjang, pelaporan sesuai mekanisme (komite etik/mutu), perlindungan pelapor, dan dokumentasi.',
+    } },
+  { id: 'iw-11', kelompok: 'C', aspek: 'Komunikasi efektif dengan pasien dan keluarga',
+    teks: 'Bagaimana Anda menyampaikan informasi pelayanan atau kondisi kesehatan kepada pasien atau keluarga yang berbeda tingkat pemahaman (misalnya lansia, orang awam, atau berasal dari budaya berbeda)?',
+    rubrik: {
+      '10-29': 'Komunikasi satu arah; tidak mampu menyesuaikan bahasa dan mengabaikan kondisi pasien atau keluarga.',
+      '30-49': 'Menyebut pentingnya komunikasi tanpa teknik konkret; tidak menyentuh keragaman pasien.',
+      '50-69': 'Menyebut teknik dasar (bahasa sederhana, menanyakan pemahaman), tetapi belum lengkap untuk keragaman budaya.',
+      '70-89': 'Menjelaskan teknik komunikasi efektif terstruktur: bahasa sederhana, validasi pemahaman, empati, dan komunikasi antarbudaya.',
+      '90-100': 'Kompetensi komunikasi lengkap: pendekatan berpusat pada pasien, bahasa disesuaikan, validasi pemahaman, kepekaan budaya lokal, dan pelibatan keluarga secara etis.',
+    } },
+  { id: 'iw-12', kelompok: 'C', aspek: 'Kerja sama tim lintas profesi',
+    teks: 'Ceritakan pengalaman Anda bekerja dalam tim lintas profesi di pelayanan kesehatan dan peran Anda dalam menjaga koordinasinya.',
+    rubrik: {
+      '10-29': 'Tidak mampu menyebut pengalaman kerja tim; berpandangan profesi sendiri berdiri sendiri.',
+      '30-49': 'Menyebut kerja tim secara normatif; peran koordinasi tidak jelas dan pengalaman lemah.',
+      '50-69': 'Pengalaman kerja tim nyata namun sederhana; koordinasi belum dijelaskan secara struktural.',
+      '70-89': 'Pengalaman nyata dengan peran jelas: komunikasi antarprofesi, konsultasi dan rujukan, serta saling menghormati kewenangan.',
+      '90-100': 'Pemahaman kolaborasi interprofesional matang: peran tiap profesi, mekanisme koordinasi formal, penyelesaian perbedaan pendapat profesional, dan kontribusi pengembangan tim.',
+    } },
+  { id: 'iw-13', kelompok: 'C', aspek: 'Penanganan keluhan pasien',
+    teks: 'Bagaimana Anda menangani pasien atau keluarga pasien yang menyampaikan keluhan terhadap pelayanan kesehatan?',
+    rubrik: {
+      '10-29': 'Tidak mampu menjelaskan penyelesaian masalah dan tidak menunjukkan orientasi pelayanan.',
+      '30-49': 'Jawaban kurang tepat dan tidak sistematis (mis. defensif atau menyalahkan pasien).',
+      '50-69': 'Jawaban cukup tepat, tetapi langkah penyelesaian belum lengkap.',
+      '70-89': 'Menjelaskan penyelesaian masalah dengan baik: komunikatif, empatik, dan sesuai prosedur.',
+      '90-100': 'Pendekatan sangat profesional: empati, komunikasi efektif, de-eskalasi, penyelesaian sistematis sesuai prosedur keluhan dan keselamatan pasien, disertai tindak lanjut perbaikan mutu.',
+    } },
+  { id: 'iw-14', kelompok: 'C', aspek: 'Bekerja di bawah tekanan',
+    teks: 'Ceritakan pengalaman Anda bekerja dalam kondisi penuh tekanan (keadaan gawat darurat, kekurangan staf, atau lonjakan pasien). Bagaimana Anda menjaga mutu pelayanan?',
+    rubrik: {
+      '10-29': 'Tidak mampu menyebut pengalaman atau sikap; menganggap kualitas pelayanan boleh turun saat sibuk.',
+      '30-49': 'Menyebut tekanan secara umum; strategi menjaga mutu tidak konkret.',
+      '50-69': 'Pengalaman nyata namun strategi sederhana; prioritas belum sistematis.',
+      '70-89': 'Menjelaskan pengalaman nyata dengan strategi tepat: prioritas, pembagian tugas, dan menjaga standar inti pelayanan.',
+      '90-100': 'Resiliensi profesional: manajemen prioritas, delegasi aman, menjaga keselamatan pasien di bawah tekanan, dan evaluasi setelah kejadian.',
+    } },
+  { id: 'iw-15', kelompok: 'C', aspek: 'Adaptasi lingkungan kerja dan budaya masyarakat',
+    teks: 'Bagaimana Anda menyesuaikan diri dengan lingkungan kerja baru serta karakteristik budaya masyarakat yang dilayani (termasuk bahasa dan kebiasaan lokal)?',
+    rubrik: {
+      '10-29': 'Tidak menunjukkan kesediaan beradaptasi; mempersoalkan budaya atau kebiasaan masyarakat tanpa sikap profesional.',
+      '30-49': 'Menyatakan siap beradaptasi secara umum tanpa pemahaman konteks budaya masyarakat setempat.',
+      '50-69': 'Menyebut cara adaptasi dasar; kaitan budaya dengan pelayanan belum jelas.',
+      '70-89': 'Menjelaskan strategi adaptasi konkret: mengenal lingkungan, belajar budaya dan bahasa lokal, pendekatan lintas budaya dalam pelayanan.',
+      '90-100': 'Strategi adaptasi matang dan berpengalaman: menghormati budaya, komunikasi kontekstual, pelibatan tokoh masyarakat atau keluarga, tetap objektif dan profesional.',
+    } },
+  { id: 'iw-16', kelompok: 'D', aspek: 'Pemahaman standar pelayanan profesi',
+    teks: 'Sebutkan standar pelayanan atau standar kompetensi yang menjadi acuan pekerjaan sesuai profesi Anda, dan bagaimana Anda menerapkannya.',
+    rubrik: {
+      '10-29': 'Tidak mengetahui standar pelayanan atau standar kompetensi profesi; jawaban bertentangan dengan standar.',
+      '30-49': 'Mengetahui nama standar secara umum tanpa isi; penerapan tidak dijelaskan.',
+      '50-69': 'Menyebut standar dengan benar sebagian; penerapan masih global.',
+      '70-89': 'Menyebut standar profesi dengan tepat (standar kompetensi, SOP, standar pelayanan) dan penerapan operasional nyata.',
+      '90-100': 'Penguasaan standar lengkap dan mutakhir disertai contoh penerapan (layanan berbasis standar, evaluasi hasil) dan kesadaran pemutakhiran standar.',
+    } },
+  { id: 'iw-17', kelompok: 'D', aspek: 'Penerapan SOP dan keselamatan pasien',
+    teks: 'Jelaskan langkah keselamatan pasien yang wajib Anda jaga dalam pekerjaan sehari-hari sesuai profesi Anda.',
+    rubrik: {
+      '10-29': 'Tidak memahami konsep keselamatan pasien; langkah yang disebut justru membahayakan pasien.',
+      '30-49': 'Mengetahui istilah keselamatan pasien tanpa langkah praktis; penerapan tidak dijelaskan.',
+      '50-69': 'Menyebut beberapa langkah benar (mis. identifikasi pasien), tetapi belum lengkap.',
+      '70-89': 'Menjelaskan langkah keselamatan pasien utama secara tepat (identifikasi, komunikasi efektif, keamanan obat, kepastian prosedur, pencegahan infeksi dan jatuh) sesuai profesi.',
+      '90-100': 'Penguasaan menyeluruh sesuai standar akreditasi: bidang-bidang keselamatan pasien, pelaporan insiden, budaya tidak menyalahkan, dan contoh nyata pencegahan.',
+    } },
+  { id: 'iw-18', kelompok: 'D', aspek: 'Penanganan masalah sesuai kewenangan',
+    teks: 'Ceritakan masalah pelayanan yang pernah Anda tangani dan bagaimana Anda memutuskan solusi sesuai kewenangan profesi Anda.',
+    rubrik: {
+      '10-29': 'Tidak mampu menjelaskan penyelesaian masalah; mengambil tindakan di luar kewenangan tanpa konsultasi atau rujukan.',
+      '30-49': 'Menyebut masalah umum; proses pengambilan keputusan tidak jelas dan tidak berbasis standar.',
+      '50-69': 'Menjelaskan masalah dan solusi cukup tepat; batas kewenangan belum eksplisit.',
+      '70-89': 'Menjelaskan analisis masalah sistematis, keputusan berbasis standar, dan konsultasi atau rujukan sesuai kewenangan.',
+      '90-100': 'Pemecahan masalah unggul: identifikasi akar masalah, keputusan tepat waktu sesuai kewenangan, kolaborasi dan rujukan benar, dokumentasi, dan evaluasi hasil.',
+    } },
+  { id: 'iw-19', kelompok: 'D', aspek: 'Dokumentasi dan rekam medis',
+    teks: 'Apa prinsip dokumentasi pelayanan atau rekam medis yang benar sesuai profesi Anda, dan mengapa dokumentasi penting bagi mutu dan perlindungan hukum?',
+    rubrik: {
+      '10-29': 'Mengabaikan dokumentasi; menyebut prinsip yang bertentangan dengan standar rekam medis.',
+      '30-49': 'Menyebut pentingnya dokumentasi secara umum tanpa prinsip teknis.',
+      '50-69': 'Menyebut prinsip pokok (tepat waktu, akurat), tetapi kaitan dengan mutu dan hukum belum lengkap.',
+      '70-89': 'Menjelaskan prinsip dokumentasi (akurat, tepat waktu, lengkap, terverifikasi) dan fungsinya bagi mutu, kontinuitas layanan, dan perlindungan hukum.',
+      '90-100': 'Pemahaman komprehensif: standar rekam medis (kelengkapan, kerahasiaan), rekam medis elektronik, dampak terhadap mutu dan klaim, serta pengalaman menjaga kualitas dokumentasi.',
+    } },
+  { id: 'iw-20', kelompok: 'D', aspek: 'Peningkatan mutu pelayanan',
+    teks: 'Bagaimana kontribusi Anda terhadap peningkatan mutu pelayanan di unit kerja? Sebutkan contoh nyata.',
+    rubrik: {
+      '10-29': 'Memandang peningkatan mutu bukan tanggung jawabnya; tidak ada gagasan kontribusi.',
+      '30-49': 'Menyebut peningkatan mutu secara normatif tanpa pemahaman mekanisme (indikator, pelaporan insiden).',
+      '50-69': 'Menyebut kontribusi sederhana; belum memahami siklus mutu dan indikator.',
+      '70-89': 'Menjelaskan kontribusi nyata: kepatuhan indikator mutu, pelaporan insiden, partisipasi tim mutu, dan perubahan kecil yang terukur.',
+      '90-100': 'Kontribusi mutu sistematis: memahami siklus mutu, indikator area kerja, analisis akar masalah, contoh perbaikan berdampak terukur, dan budaya mutu berkelanjutan.',
+    } },
+  { id: 'iw-21', kelompok: 'E', aspek: 'Kesiapan sesuai kebutuhan fasilitas',
+    teks: 'Jelaskan pemahaman Anda terhadap fungsi fasilitas tempat Anda dilamar (Dinas Kesehatan, Rumah Sakit, atau Puskesmas) dan kontribusi profesi Anda di dalamnya.',
+    rubrik: {
+      '10-29': 'Tidak memahami fungsi fasilitas yang dilamar; kontribusi profesi tidak dikenal.',
+      '30-49': 'Mengetahui fungsi secara sangat umum; kontribusi profesi belum nyata.',
+      '50-69': 'Menjelaskan fungsi utama fasilitas dengan benar; kontribusi profesi masih umum.',
+      '70-89': 'Menjelaskan fungsi fasilitas (Dinkes: manajemen dan penguatan program; RS: layanan rujukan kuratif; Puskesmas: upaya kesehatan masyarakat dan pengelolaan UKP) beserta kontribusi profesi secara operasional.',
+      '90-100': 'Pemahaman menyeluruh: fungsi fasilitas dalam sistem rujukan dan manajemen program, kontribusi profesi lintas program (promotif-preventif-kuratif-rehabilitatif), dan kesiapan kontribusi konkret di unit formasi.',
+    } },
+  { id: 'iw-22', kelompok: 'E', aspek: 'Penanganan kondisi kedaruratan',
+    teks: 'Ceritakan penanganan kondisi kedaruratan yang pernah Anda hadapi sesuai kompetensi profesi Anda, termasuk batas kewenangan dan rujukan.',
+    rubrik: {
+      '10-29': 'Tidak mampu menjelaskan penanganan gawat darurat; tindakan yang disebut membahayakan pasien atau di luar kompetensi.',
+      '30-49': 'Pengetahuan gawat darurat lemah; langkah tidak sistematis dan rujukan tidak disebut.',
+      '50-69': 'Menjelaskan penanganan dasar cukup tepat; batas kewenangan dan rujukan kurang eksplisit.',
+      '70-89': 'Menjelaskan respons darurat sistematis: penilaian cepat, tindakan awal sesuai kompetensi, stabilisasi, dan rujukan yang tepat.',
+      '90-100': 'Kompetensi darurat unggul: protokol sesuai profesi, pengamanan situasi, komunikasi tim dan rujukan tepat waktu, dokumentasi, dan pembelajaran setelah kejadian.',
+    } },
+  { id: 'iw-23', kelompok: 'E', aspek: 'Batas kewenangan dan tanggung jawab profesional',
+    teks: 'Bagaimana Anda bersikap ketika diminta atau didorong melakukan tindakan yang di luar kewenangan profesi Anda, misalnya oleh atasan atau permintaan pasien?',
+    rubrik: {
+      '10-29': 'Menyatakan akan tetap melaksanakan tindakan di luar kewenangan; tidak menyadari risiko hukum dan keselamatan.',
+      '30-49': 'Menolak secara normatif tanpa pemahaman dasar dan cara komunikasinya.',
+      '50-69': 'Menyatakan menolak dengan alasan yang benar, tetapi cara komunikasi dan alternatif solusi belum jelas.',
+      '70-89': 'Menolak dengan dasar regulasi dan profesi yang tepat, menjelaskan risiko, dan menawarkan alternatif (konsultasi, rujukan, tindakan sesuai kewenangan).',
+      '90-100': 'Sikap profesional penuh: komunikasi asertif dan sopan, dasar regulasi kewenangan profesi, dokumentasi, dan alternatif pelayanan yang tetap menjaga keselamatan pasien serta hubungan kerja.',
+    } },
+  { id: 'iw-24', kelompok: 'E', aspek: 'Kesiapan wilayah keterbatasan SDM dan sarana prasarana',
+    teks: 'Apakah Anda siap bekerja di wilayah atau kondisi dengan keterbatasan SDM dan sarana prasarana? Jelaskan strategi Anda menjaga mutu pelayanan dalam kondisi tersebut.',
+    rubrik: {
+      '10-29': 'Menolak atau menganggap kondisi terbatas sebagai alasan menurunkan mutu; tidak ada strategi.',
+      '30-49': 'Menyatakan siap secara normatif; strategi menjaga mutu tidak konkret.',
+      '50-69': 'Menyebut strategi dasar; pemahaman konteks wilayah kerja luas atau terbatas kurang.',
+      '70-89': 'Kesiapan jelas dengan strategi nyata: prioritas pelayanan, kreativitas sarpras, sinergi tim dan rujukan, serta pengembangan mandiri.',
+      '90-100': 'Kesiapan strategis berpengalaman: adaptasi sarpras, manajemen sumber daya, pemanfaatan rujukan termasuk telekonsultasi, pemberdayaan tim atau kader, dan standar mutu tetap terjaga.',
+    } },
+  { id: 'iw-25', kelompok: 'E', aspek: 'Pengembangan kompetensi dan keberlanjutan pelayanan',
+    teks: 'Bagaimana rencana Anda mengembangkan kompetensi profesional berkelanjutan, dan bagaimana Anda memandang kontribusi Anda terhadap keberlanjutan pelayanan kesehatan instansi ini?',
+    rubrik: {
+      '10-29': 'Tidak ada rencana pengembangan diri; memandang kontribusi semata sebagai kewajiban jangka pendek.',
+      '30-49': 'Rencana umum tanpa target atau mekanisme; kontribusi keberlanjutan belum terpikir.',
+      '50-69': 'Rencana pengembangan cukup jelas (pelatihan, penilaian periodik); kontribusi keberlanjutan masih umum.',
+      '70-89': 'Rencana pengembangan terstruktur (pembelajaran berkelanjutan, penilaian periodik, pelatihan, mentoring) disertai kontribusi jangka panjang yang realistis.',
+      '90-100': 'Rencana pengembangan unggul dan terukur disertai komitmen keberlanjutan pelayanan: kompetensi sesuai kebutuhan unit formasi, transfer pengetahuan ke tim, dan visi pelayanan selaras program kesehatan daerah.',
+    } },
 ];
+const INSTRUMEN_KELOMPOK = {
+  A: 'A. Aspek Umum dan Motivasi',
+  B: 'B. Integritas, Etika, dan Profesionalisme',
+  C: 'C. Kompetensi Interpersonal dan Pelayanan Publik',
+  D: 'D. Kompetensi Teknis dan Pelaksanaan Pekerjaan',
+  E: 'E. Kompetensi Spesifik dan Kesiapan Penugasan',
+};
+/* Pilihan nilai resmi (kelipatan 10) dan kategori otomatis per rentang */
+const SCORE_CHOICES = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+const scoreCategory = (v) => {
+  if (v == null) return null;
+  if (v >= 90) return { label: 'Sangat Baik', cls: 'badge-green' };
+  if (v >= 70) return { label: 'Baik', cls: 'badge-blue' };
+  if (v >= 50) return { label: 'Cukup', cls: 'badge-orange' };
+  if (v >= 30) return { label: 'Kurang', cls: 'badge-red' };
+  return { label: 'Sangat Kurang', cls: 'badge-red' };
+};
 
 // Unit formasi contoh (dari tabel contoh pengguna). Seed hanya bila tabel
 // units masih kosong; UNIQUE(name) mencegah duplikat unit formasi.
@@ -496,422 +654,6 @@ const SEED_UNITS = [
   ['un-pkm', 'UPTD Puskesmas'],
   ['un-psc', 'PSC 119'],
 ];
-
-// --- SEED PENILAIAN WAWANCARA (dibangkitkan dari migrations/001 — jangan edit manual) ---
-// Dipakai hanya untuk DATABASE BARU (tabel kategori masih kosong). Database
-// yang sudah diisi (mis. lewat file migrasi) tidak di-seed ulang.
-const SEED_CATEGORIES = [
-  { id: "kat-01", code: "KAT-01", name: "Integritas dan Kejujuran", description: "Menilai kejujuran, keberpihakan pada nilai etik, kerahasiaan, dan sikap tidak toleran terhadap pelanggaran.", display_order: 1 },
-  { id: "kat-02", code: "KAT-02", name: "Loyalitas dan Komitmen Pengabdian", description: "Menilai kesetiaan pada instansi, kesediaan menyelesaikan masa penugasan, dan komitmen mengabdi di daerah penempatan.", display_order: 2 },
-  { id: "kat-03", code: "KAT-03", name: "Motivasi dan Etos Kerja", description: "Menilai dorongan mengikuti seleksi, semangat kerja, dan inisiatif pengembangan diri selama penugasan.", display_order: 3 },
-  { id: "kat-04", code: "KAT-04", name: "Kemampuan Komunikasi", description: "Menilai kemampuan menyampaikan informasi medis secara tepat, empatik, dan mudah dipahami pasien maupun rekan kerja.", display_order: 4 },
-  { id: "kat-05", code: "KAT-05", name: "Kemampuan Berbahasa", description: "Menilai penguasaan bahasa Indonesia formal/laporan tertulis serta penyesuaian bahasa dengan masyarakat setempat.", display_order: 5 },
-  { id: "kat-06", code: "KAT-06", name: "Kompetensi Dasar Sesuai Profesi", description: "Menilai penguasaan kewenangan, standar kompetensi, etika profesi, dan ruang lingkup praktik sesuai profesi pelamar.", display_order: 6 },
-  { id: "kat-07", code: "KAT-07", name: "Wawasan dan Pengetahuan Umum", description: "Menilai pengetahuan umum, wawasan kebangsaan, dan pemahaman konteks wilayah penempatan.", display_order: 7 },
-  { id: "kat-08", code: "KAT-08", name: "Pemecahan Masalah dan Pengambilan Keputusan", description: "Menilai ketepatan analisis masalah, tindakan prioritas, dan keputusan pada kondisi terbatas/mendesak.", display_order: 8 },
-  { id: "kat-09", code: "KAT-09", name: "Kerja Sama Tim dan Kolaborasi", description: "Menilai kemampuan bekerja lintas profesi, menghargai peran tim, dan menyelesaikan perbedaan pendapat.", display_order: 9 },
-  { id: "kat-10", code: "KAT-10", name: "Adaptasi dan Fleksibilitas", description: "Menilai kecepatan beradaptasi dengan lingkungan, budaya kerja, dan keterbatasan fasilitas di unit penempatan.", display_order: 10 },
-  { id: "kat-11", code: "KAT-11", name: "Disiplin dan Tanggung Jawab", description: "Menilai kedisiplinan waktu, kepatuhan pada aturan, dan tanggung jawab atas tugas yang diemban.", display_order: 11 },
-  { id: "kat-12", code: "KAT-12", name: "Orientasi Pelayanan dan Empati", description: "Menilai fokus pada kepuasan pelayanan, kesabaran, dan kepekaan terhadap keluhan pasien/keluarga.", display_order: 12 },
-  { id: "kat-13", code: "KAT-13", name: "Kepemimpinan dan Inisiatif", description: "Menilai kemampuan memimpin kegiatan, mengoordinasikan tim, dan mengambil inisiatif perbaikan pelayanan.", display_order: 13 },
-  { id: "kat-14", code: "KAT-14", name: "Kesiapan Penempatan dan Pengabdian di Daerah", description: "Menilai kesiapan diri dan keluarga untuk ditempatkan di daerah penugasan serta rencana kontribusi di sana.", display_order: 14 },
-  { id: "kat-15", code: "KAT-15", name: "Pemahaman Regulasi dan Etika Profesi", description: "Menilai pemahaman regulasi praktik (UU Kesehatan, PP, KKI/per-organisasi profesi) dan penerapan kode etik.", display_order: 15 },
-];
-
-const SEED_QUESTIONS_WAWANCARA = [
-  { id: "qk-01-1", code: "Q-0001", text: "Bagaimana Anda menyikapi apabila menemukan rekan kerja yang melakukan pelanggaran etika profesi?", category: "Integritas dan Kejujuran", category_id: "kat-01", description: "Indikator: menyebutkan alur pelaporan, tidak melindungi pelanggaran, memahami kanal pelaporan internal.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-01-2", code: "Q-0002", text: "Apa yang akan Anda lakukan apabila diminta melakukan tindakan yang bertentangan dengan standar profesi?", category: "Integritas dan Kejujuran", category_id: "kat-01", description: "Indikator: menolak dengan alasan standar, menawarkan alternatif sesuai standar, mencatat dan melaporkan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-01-3", code: "Q-0003", text: "Bagaimana Anda menjaga kerahasiaan informasi dan data pasien?", category: "Integritas dan Kejujuran", category_id: "kat-01", description: "Indikator: memahami kerahasiaan rekam medis, tidak menyebarluaskan data, praktik penyimpanan data yang aman.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: [] },
-  { id: "qk-02-1", code: "Q-0004", text: "Apa alasan Anda mengikuti program Penugasan Khusus Tenaga Medis dan Tenaga Kesehatan di Kabupaten Kutai Kartanegara?", category: "Loyalitas dan Komitmen Pengabdian", category_id: "kat-02", description: "Indikator: motivasi pengabdian yang rasional, pemahaman program, bukan alasan semata administratif.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-02-2", code: "Q-0005", text: "Apakah Anda bersedia ditempatkan di wilayah yang jauh dari pusat perkotaan?", category: "Loyalitas dan Komitmen Pengabdian", category_id: "kat-02", description: "Indikator: kesediaan tegas disertai pertimbangan realistis dan rencana logistik pribadi.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-02-3", code: "Q-0006", text: "Bagaimana komitmen Anda apabila ditempatkan di fasilitas pelayanan kesehatan dengan keterbatasan sarana dan prasarana?", category: "Loyalitas dan Komitmen Pengabdian", category_id: "kat-02", description: "Indikator: sikap realistis, strategi kerja dengan sarana terbatas, tidak menuntut kondisi ideal.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: [] },
-  { id: "qk-02-4", code: "Q-0007", text: "Apakah Anda bersedia menyelesaikan masa penugasan sesuai ketentuan yang berlaku?", category: "Loyalitas dan Komitmen Pengabdian", category_id: "kat-02", description: "Indikator: komitmen menyelesaikan masa penugasan, memahami konsekuensi pembatalan penugasan.", weight: 1, min_score: 0, max_score: 100, display_order: 4, target_professions: [] },
-  { id: "qk-02-5", code: "Q-0008", text: "Bagaimana sikap Anda apabila mendapatkan penugasan di luar lokasi yang menjadi pilihan awal?", category: "Loyalitas dan Komitmen Pengabdian", category_id: "kat-02", description: "Indikator: menerima keputusan instansi, tetap profesional, tidak menolak dengan alasan subjektif.", weight: 1, min_score: 0, max_score: 100, display_order: 5, target_professions: [] },
-  { id: "qk-03-1", code: "Q-0009", text: "Mengapa Anda memilih mengabdi di instansi pemerintah daerah, dan apa target Anda selama masa penugasan?", category: "Motivasi dan Etos Kerja", category_id: "kat-03", description: "Indikator: motivasi berorientasi pelayanan publik, target pengembangan diri dan pelayanan yang konkret.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-03-2", code: "Q-0010", text: "Bagaimana Anda mempertahankan produktivitas ketika bekerja di bawah tekanan?", category: "Motivasi dan Etos Kerja", category_id: "kat-03", description: "Indikator: strategi manajemen stres, pengaturan prioritas, contoh nyata pengalaman.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-03-3", code: "Q-0011", text: "Ceritakan rencana pengembangan kompetensi Anda selama masa penugasan.", category: "Motivasi dan Etos Kerja", category_id: "kat-03", description: "Indikator: rencana belajar berkelanjutan (pelatihan, STS/sertifikasi, supervisi klinis).", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: [] },
-  { id: "qk-04-1", code: "Q-0012", text: "Bagaimana cara Anda menjelaskan kondisi pasien kepada keluarga pasien yang sulit memahami informasi medis?", category: "Kemampuan Komunikasi", category_id: "kat-04", description: "Indikator: bahasa sederhana, memastikan pemahaman (teach-back), empati.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-04-2", code: "Q-0013", text: "Bagaimana Anda menghadapi pasien atau keluarga pasien yang sedang marah?", category: "Kemampuan Komunikasi", category_id: "kat-04", description: "Indikator: tetap tenang, mendengarkan aktif, deeskalasi, menindaklanjuti keluhan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-04-3", code: "Q-0014", text: "Bagaimana cara Anda membangun komunikasi efektif dengan tenaga kesehatan lainnya?", category: "Kemampuan Komunikasi", category_id: "kat-04", description: "Indikator: serah terima terstruktur (SBAR), rapat tim, hirarki komunikasi yang sehat.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: [] },
-  { id: "qk-05-1", code: "Q-0015", text: "Bagaimana kemampuan Anda menyusun laporan pelayanan tertulis yang jelas dan sistematis?", category: "Kemampuan Berbahasa", category_id: "kat-05", description: "Indikator: struktur laporan, ketepatan istilah, pengalaman menyusun laporan kasus/kegiatan.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-05-2", code: "Q-0016", text: "Bagaimana Anda menyesuaikan bahasa saat melayani masyarakat yang lebih familiar dengan bahasa daerah?", category: "Kemampuan Berbahasa", category_id: "kat-05", description: "Indikator: kesediaan beradaptasi bahasa, menghindari jargon medis, melibatkan penerjemah/teman sejawat bila perlu.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-06-0a", code: "Q-0017", text: "Jelaskan standar kompetensi, kewenangan praktik, dan batas tindakan sesuai profesi Anda.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: memahami ruang lingkup praktik, tidak melampaui kewenangan, rujukan yang tepat.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-06-0b", code: "Q-0018", text: "Bagaimana Anda menjaga mutu dan keselamatan pasien sesuai standar profesi di unit kerja dengan sarana terbatas?", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: prioritas keselamatan pasien, SOP adaptif, pelaporan insiden.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-06-an", code: "Q-0026", text: "Jelaskan persiapan alat dan pemantauan pasien sebelum dan sesudah tindakan anestesi.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: checklist alat, monitoring standar, penanganan komplikasi awal.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Penata Anestesi"] },
-  { id: "qk-06-ap", code: "Q-0023", text: "Bagaimana Anda mengelola obat pada fasilitas dengan stok terbatas agar pelayanan tetap aman?", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: manajemen stok, substitusi rasional, farmakovigilans.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Apoteker"] },
-  { id: "qk-06-bd", code: "Q-0022", text: "Jelaskan langkah penanganan kegawatdaruratan obstetri-neonatal dasar yang Anda kuasai.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: APN/resusitasi bayi baru lahir, kriteria rujukan, dokumentasi persalinan.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Bidan"] },
-  { id: "qk-06-dg", code: "Q-0020", text: "Jelaskan penanganan kegawatdaruratan bidang gigi dan mulut di fasilitas dengan sarana terbatas.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: penanganan awal yang benar, indikasi rujukan, pencegahan infeksi.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Dokter Gigi"] },
-  { id: "qk-06-dr", code: "Q-0019", text: "Jelaskan penatalaksanaan satu kasus kegawatdarurat yang paling sering Anda tangani di fasilitas tingkat pertama.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: algoritma ATLS/APN yang benar, keputusan rujukan, dokumentasi.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Dokter"] },
-  { id: "qk-06-fi", code: "Q-0025", text: "Jelaskan program rehabilitasi yang Anda susun untuk pasien pasca-stroke di tingkat puskesmas.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: asesmen fungsi, program bertahap realistis, edukasi keluarga.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Fisioterapis"] },
-  { id: "qk-06-pr", code: "Q-0021", text: "Jelaskan asesmen keperawatan dan implementasi intervensi pada pasien dengan risiko tinggi.", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: metode asesmen (DDL/HD), prioritas masalah, evaluasi intervensi.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Perawat"] },
-  { id: "qk-06-ra", code: "Q-0027", text: "Bagaimana Anda menerapkan prinsip proteksi radiasi bagi pasien, petugas, dan lingkungan?", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: ALARA, pelindung, pembatasan repetisi eksposur.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Radiografer"] },
-  { id: "qk-06-te", code: "Q-0024", text: "Bagaimana Anda merawat dan memelihara alat elektromedis vital agar selalu siap pakai?", category: "Kompetensi Dasar Sesuai Profesi", category_id: "kat-06", description: "Indikator: jadwal pemeliharaan preventif, penanganan kerusakan, kalibrasi.", weight: 1, min_score: 0, max_score: 100, display_order: 3, target_professions: ["Teknisi Elektromedis"] },
-  { id: "qk-07-1", code: "Q-0028", text: "Apa yang Anda ketahui tentang Kabupaten Kutai Kartanegara dan tantangan pelayanan kesehatannya?", category: "Wawasan dan Pengetahuan Umum", category_id: "kat-07", description: "Indikator: pengetahuan dasar wilayah, sebaran fasilitas, isu pelayanan daerah.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-07-2", code: "Q-0029", text: "Apa peran tenaga kesehatan dalam mendukung tujuan pembangunan kesehatan nasional?", category: "Wawasan dan Pengetahuan Umum", category_id: "kat-07", description: "Indikator: memahami transformasi primer, indikator kesehatan dasar.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-08-1", code: "Q-0030", text: "Berikan contoh masalah pelayanan yang pernah Anda selesaikan dengan sumber daya terbatas.", category: "Pemecahan Masalah dan Pengambilan Keputusan", category_id: "kat-08", description: "Indikator: identifikasi akar masalah, langkah solusi, hasil yang terukur.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-08-2", code: "Q-0031", text: "Apa yang Anda lakukan bila alat utama rusak saat pasien membutuhkan pemeriksaan mendesak?", category: "Pemecahan Masalah dan Pengambilan Keputusan", category_id: "kat-08", description: "Indikator: prioritas keselamatan pasien, alternatif alat/rujukan, pelaporan kerusakan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-09-1", code: "Q-0032", text: "Bagaimana Anda bekerja bersama profesi lain dalam tim pelayanan kesehatan?", category: "Kerja Sama Tim dan Kolaborasi", category_id: "kat-09", description: "Indikator: menghargai peran tiap profesi, komunikasi terstruktur, kolaborasi kasus.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-09-2", code: "Q-0033", text: "Ceritakan pengalaman Anda menyelesaikan perbedaan pendapat dalam tim kerja.", category: "Kerja Sama Tim dan Kolaborasi", category_id: "kat-09", description: "Indikator: fokus pada kepentingan pasien, mediasi, kesepakatan berbasis data.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-10-1", code: "Q-0034", text: "Bagaimana cara Anda beradaptasi dengan budaya kerja dan lingkungan sosial baru di daerah penugasan?", category: "Adaptasi dan Fleksibilitas", category_id: "kat-10", description: "Indikator: strategi adaptasi konkret, sikap terbuka terhadap budaya lokal.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-10-2", code: "Q-0035", text: "Ceritakan pengalaman Anda bekerja di lingkungan dengan keterbatasan fasilitas atau tenaga.", category: "Adaptasi dan Fleksibilitas", category_id: "kat-10", description: "Indikator: contoh nyata, penyesuaian cara kerja, tetap menjaga mutu.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-11-1", code: "Q-0036", text: "Bagaimana Anda menjaga kedisiplinan hadir dan pemberian pelayanan sesuai jam kerja di daerah penugasan?", category: "Disiplin dan Tanggung Jawab", category_id: "kat-11", description: "Indikator: kepatuhan jam kerja/sk jadwal piket, komitmen saat tugas luar.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-11-2", code: "Q-0037", text: "Apa yang Anda lakukan bila rekan kerja yang sejadwal tidak hadir pada saat bertugas?", category: "Disiplin dan Tanggung Jawab", category_id: "kat-11", description: "Indikator: solusi jaga pelayanan, koordinasi atasan, dokumentasi kejadian.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-12-1", code: "Q-0038", text: "Bagaimana Anda menangani keluhan pasien atas pelayanan yang dianggap lambat?", category: "Orientasi Pelayanan dan Empati", category_id: "kat-12", description: "Indikator: empati, komunikasi penjelasan, perbaikan alur pelayanan.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-12-2", code: "Q-0039", text: "Berikan contoh bentuk empati Anda dalam melayani pasien dari kelompok rentan.", category: "Orientasi Pelayanan dan Empati", category_id: "kat-12", description: "Indikator: contoh konkret (lansia, ibu, penyandang disabilitas, kemiskinan).", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-13-1", code: "Q-0040", text: "Ceritakan pengalaman Anda memimpin atau mengoordinasikan kegiatan kesehatan.", category: "Kepemimpinan dan Inisiatif", category_id: "kat-13", description: "Indikator: peran nyata, pembagian tugas, pencapaian kegiatan.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-13-2", code: "Q-0041", text: "Inisiatif apa yang pernah Anda ambil untuk memperbaiki pelayanan tanpa diminta atasan?", category: "Kepemimpinan dan Inisiatif", category_id: "kat-13", description: "Indikator: inisiatif berbasis data, hasil perbaikan, keberlanjutan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-14-1", code: "Q-0042", text: "Sejauh mana kesiapan diri dan keluarga Anda mengikuti penugasan di daerah, termasuk rencana hunian dan transportasi?", category: "Kesiapan Penempatan dan Pengabdian di Daerah", category_id: "kat-14", description: "Indikator: kesiapan realistis, rencana logistik keluarga, komitmen tinggal selama penugasan.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-14-2", code: "Q-0043", text: "Apa rencana kontribusi Anda bagi masyarakat setempat selama masa penugasan?", category: "Kesiapan Penempatan dan Pengabdian di Daerah", category_id: "kat-14", description: "Indikator: rencana kontribusi sesuai profesi (UKS, promotif-preventif, pelayanan poli).", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-  { id: "qk-15-1", code: "Q-0044", text: "Apa yang Anda ketahui tentang regulasi yang mengatur praktik profesi Anda (UU Kesehatan, PP, aturan organisasi profesi)?", category: "Pemahaman Regulasi dan Etika Profesi", category_id: "kat-15", description: "Indikator: menyebut regulasi yang relevan, memahami kewajiban registrasi/lisensi/STR.", weight: 1, min_score: 0, max_score: 100, display_order: 1, target_professions: [] },
-  { id: "qk-15-2", code: "Q-0045", text: "Bagaimana Anda bersikap bila ada instruksi kerja yang bertentangan dengan kode etik profesi?", category: "Pemahaman Regulasi dan Etika Profesi", category_id: "kat-15", description: "Indikator: komunikasi asertif, tidak melaksanakan instruksi melanggar etik, jalur pelaporan.", weight: 1, min_score: 0, max_score: 100, display_order: 2, target_professions: [] },
-];
-
-/* ============================== MODE WAWANCARA TERPANDU ==============================
-   Rubrik 5 opsi per pertanyaan: pewawancara cukup memilih satu opsi jawaban
-   paling sesuai, sistem langsung menetapkan nilai. Urutan opsi dari terbaik ke
-   terlemah; skor mengikuti kisaran pedoman penilaian:
-   Sangat Baik 95 · Baik 85 · Cukup 75 · Kurang 65 · Sangat Kurang 50. */
-const GW_BANDS = [
-  { label: 'Sangat Baik',   score: 95 },
-  { label: 'Baik',          score: 85 },
-  { label: 'Cukup',         score: 75 },
-  { label: 'Kurang',        score: 65 },
-  { label: 'Sangat Kurang', score: 50 },
-];
-// Deskripsi opsi per pertanyaan (index 0 = Sangat Baik ... 4 = Sangat Kurang),
-// disesuaikan dengan indikator jawaban tiap pertanyaan.
-const GW_RUBRIC = {
-  'qk-01-1': [
-    'Jelas alur dan kanal pelaporan internal, tidak melindungi pelanggaran, disertai contoh tindak lanjut nyata.',
-    'Menyebut alur pelaporan dan tidak melindungi pelanggaran; contoh nyata belum detail.',
-    'Paham harus dilaporkan, tetapi alur dan kanal pelaporan belum lengkap.',
-    'Jawaban umum seperti "akan dibicarakan"; tanpa langkah konkret dan contoh.',
-    'Mengejanakan rekan atau menghindari pelaporan; salah paham alur etik.',
-  ],
-  'qk-01-2': [
-    'Tegas menolak dengan alasan standar, menawarkan alternatif, mencatat dan melaporkan, disertai contoh.',
-    'Menolak dengan alasan standar dan menawarkan alternatif; dokumentasi dan pelaporan belum disebut.',
-    'Menolak tindakan tersebut tetapi tanpa alternatif atau tanpa menyebut pelaporan.',
-    'Ragu-ragu dan cenderung mengikuti bila ditekan atasan atau rekan kerja.',
-    'Bersedia melaksanakan; tidak memahami standar profesi yang berlaku.',
-  ],
-  'qk-01-3': [
-    'Memahami kewajiban hukum kerahasiaan, praktik penyimpanan aman, dan contoh situasi penolakan akses tidak sah.',
-    'Menyebut prinsip kerahasiaan dan praktik penyimpanan aman; contoh belum konkret.',
-    'Paham pentingnya kerahasiaan; langkah praktik sehari-hari kurang jelas.',
-    'Jawaban umum; sadar atau tidak, terbiasa membahas kasus di ruang publik.',
-    'Tidak memahami kewajiban kerahasiaan informasi dan rekam medis.',
-  ],
-  'qk-02-1': [
-    'Motivasi pengabdian rasional dan pemahaman program yang benar, bukan alasan administratif semata.',
-    'Motivasi pengabdian jelas; pemahaman program cukup tetapi belum dalam.',
-    'Motivasi campuran antara pengabdian dan kepentingan pribadi; pemahaman program dangkal.',
-    'Alasan administratif atau karier semata; tidak memahami program.',
-    'Tidak dapat menyebut alasan yang masuk akal untuk mengikuti program.',
-  ],
-  'qk-02-2': [
-    'Kesediaan tegas disertai pertimbangan realistis dan rencana logistik pribadi yang matang.',
-    'Bersedia dengan pertimbangan realistis; rencana logistik masih sederhana.',
-    'Bersedia tetapi ragu-ragu; belum ada rencana nyata.',
-    'Bersedia asalkan ada kemudahan; pertimbangan sangat minim.',
-    'Menolak atau bersyarat berat di luar ketentuan penugasan.',
-  ],
-  'qk-02-3': [
-    'Sikap realistis dengan strategi kerja jelas di sarana terbatas, disertai contoh pengalaman relevan.',
-    'Realistis dan mau beradaptasi; strategi kerja belum terinci.',
-    'Menerima penugasan namun menuntut kondisi ideal terlebih dahulu.',
-    'Cenderung mengeluhkan keterbatasan; tanpa strategi kerja.',
-    'Menolak bekerja pada fasilitas dengan keterbatasan sarana.',
-  ],
-  'qk-02-4': [
-    'Komitmen penuh menyelesaikan masa penugasan dan memahami konsekuensi pembatalannya.',
-    'Berkomitmen menyelesaikan penugasan; konsekuensi pembatalan dipahami sebagian.',
-    'Bersedia tetapi menyebut kemungkinan berhenti tanpa alasan kuat.',
-    'Ragu-ragu; lebih fokus mencari celah berhenti lebih awal.',
-    'Tidak berkomitmen atau tidak mengetahui ketentuan masa penugasan.',
-  ],
-  'qk-02-5': [
-    'Menerima keputusan instansi dan tetap profesional, disertai contoh sikap serupa di masa lalu.',
-    'Menerima dan profesional; contoh penerapan belum ada.',
-    'Menerima dengan keberatan pribadi yang cukup besar.',
-    'Menyatakan akan segera mengajukan permohonan pindah.',
-    'Menolak penugasan di luar lokasi pilihannya.',
-  ],
-  'qk-03-1': [
-    'Motivasi berorientasi pelayanan publik dengan target pengembangan diri dan pelayanan yang konkret dan terukur.',
-    'Motivasi jelas; target ada tetapi masih umum.',
-    'Motivasi cukup; target samar dan belum terukur.',
-    'Motivasi lemah; tidak memiliki target.',
-    'Tidak dapat menjelaskan alasan maupun target.',
-  ],
-  'qk-03-2': [
-    'Strategi manajemen stres dan prioritas jelas, disertai contoh nyata produktivitas yang terjaga.',
-    'Ada strategi dan contoh nyata; kedalaman analisis sedang.',
-    'Menyebut strategi umum; contoh kurang spesifik.',
-    'Mengaku terbebani tekanan; tanpa strategi menghadapi.',
-    'Tidak dapat menjawab atau menyerah pada tekanan kerja.',
-  ],
-  'qk-03-3': [
-    'Rencana belajar berkelanjutan konkret: pelatihan, STS/sertifikasi, atau supervisi klinis dengan tahapan.',
-    'Rencana pengembangan jelas namun belum bertahap.',
-    'Rencana umum seperti "belajar dari pengalaman".',
-    'Belum memiliki rencana pengembangan diri.',
-    'Tidak melihat perlunya pengembangan kompetensi.',
-  ],
-  'qk-04-1': [
-    'Bahasa sederhana, verifikasi pemahaman (teach-back), dan empati, disertai contoh nyata.',
-    'Bahasa sederhana dan empati; pemahaman belum diverifikasi (teach-back).',
-    'Cara menjelaskan benar sebagian; tanpa pengecekan pemahaman.',
-    'Menggunakan jargon teknis; tidak mengecek pemahaman keluarga.',
-    'Tidak mampu menjelaskan atau bersikap tidak sabar.',
-  ],
-  'qk-04-2': [
-    'Tetap tenang, mendengarkan aktif, deeskalasi terukur, dan menindaklanjuti keluhan, disertai contoh.',
-    'Tenang dan mendengarkan aktif; tindak lanjut keluhan kurang jelas.',
-    'Tenang tetapi pasif; keluhan tidak ditindaklanjuti.',
-    'Ikut emosional atau menghindari pasien yang marah.',
-    'Membalas dengan kasar atau menyalahkan pasien/keluarga.',
-  ],
-  'qk-04-3': [
-    'Menyebut serah terima terstruktur (SBAR), rapat tim, dan hirarki komunikasi sehat, disertai contoh kolaborasi.',
-    'Menyebut serah terima terstruktur; contoh kolaborasi kurang.',
-    'Komunikasi informal saja; tanpa struktur baku.',
-    'Jawaban umum seperti "komunikasi harus baik".',
-    'Tidak memahami pentingnya komunikasi dalam tim.',
-  ],
-  'qk-05-1': [
-    'Menyebut struktur laporan, ketepatan istilah, dan pengalaman nyata menyusun laporan kasus/kegiatan.',
-    'Struktur dan pengalaman menyusun laporan ada; contoh sedang.',
-    'Menyusun laporan tetapi belum sistematis.',
-    'Jarang menyusun laporan tertulis dalam pekerjaan.',
-    'Kesulitan menyusun laporan dasar.',
-  ],
-  'qk-05-2': [
-    'Adaptif, menghindari jargon, melibatkan penerjemah/teman sejawat bila perlu, disertai contoh.',
-    'Adaptif dan menghindari jargon; strategi pendamping belum disebut.',
-    'Mau menyesuaikan bahasa tetapi caranya belum jelas.',
-    'Tetap memakai jargon; kurang mau menyesuaikan diri.',
-    'Menolak menyesuaikan bahasa dengan masyarakat setempat.',
-  ],
-  'qk-06-0a': [
-    'Menjelaskan ruang lingkup praktik, batas tindakan, dan rujukan yang tepat, disertai contoh.',
-    'Memahami kewenangan dan rujukan; detail batas tindakan kurang.',
-    'Pemahaman parsial atas batas kewenangan praktik.',
-    'Tidak yakin batas tindakan yang boleh dilakukan.',
-    'Salah konsep tentang kewenangan praktik profesi.',
-  ],
-  'qk-06-0b': [
-    'Prioritas keselamatan pasien, SOP adaptif pada sarana terbatas, dan pelaporan insiden, disertai contoh.',
-    'Menyebut prioritas keselamatan dan SOP; pelaporan insiden kurang.',
-    'Fokus pada pelayanan; keselamatan pasien belum eksplisit.',
-    'Tidak memiliki konsep SOP dan keselamatan pasien.',
-    'Pandangan bertentangan dengan prinsip keselamatan pasien.',
-  ],
-  'qk-06-dr': [
-    'Algoritma ATLS/APN tepat urut, keputusan rujukan jelas, dokumentasi lengkap.',
-    'Algoritma benar; keputusan rujukan atau dokumentasi kurang rinci.',
-    'Penanganan benar sebagian; langkah tidak utuh.',
-    'Langkah penatalaksanaan tidak sistematis.',
-    'Salah algoritma atau tidak memahami kasus kegawatdaruratan.',
-  ],
-  'qk-06-dg': [
-    'Penanganan awal benar, indikasi rujukan tepat, dan pencegahan infeksi lengkap.',
-    'Penanganan awal benar; indikasi rujukan atau pencegahan infeksi kurang.',
-    'Penanganan benar sebagian; langkah tidak utuh.',
-    'Langkah penanganan tidak sistematis.',
-    'Salah prosedur atau tidak memahami kegawatdaruratan gigi-mulut.',
-  ],
-  'qk-06-pr': [
-    'Metode asesmen (DDL/HD) tepat, prioritas masalah jelas, dan evaluasi intervensi terukur.',
-    'Metode asesmen tepat; prioritas atau evaluasi kurang rinci.',
-    'Asesmen benar sebagian; langkah tidak utuh.',
-    'Asesmen tidak sistematis.',
-    'Salah metode atau tidak memahami asesmen pasien risiko tinggi.',
-  ],
-  'qk-06-bd': [
-    'Langkah APN/resusitasi bayi baru lahir tepat, kriteria rujukan jelas, dokumentasi persalinan lengkap.',
-    'Langkah APN benar; kriteria rujukan atau dokumentasi kurang.',
-    'Penanganan benar sebagian; langkah tidak utuh.',
-    'Langkah penanganan tidak sistematis.',
-    'Salah prosedur atau tidak memahami kegawatdaruratan obstetri-neonatal.',
-  ],
-  'qk-06-ap': [
-    'Manajemen stok, substitusi rasional, dan farmakovigilans dijelaskan lengkap dengan contoh.',
-    'Manajemen stok dan substitusi rasional ada; farmakovigilans kurang.',
-    'Pengelolaan stok benar sebagian.',
-    'Pengelolaan obat tidak sistematis.',
-    'Praktik berisiko bagi keselamatan pelayanan obat.',
-  ],
-  'qk-06-te': [
-    'Jadwal pemeliharaan preventif, penanganan kerusakan, dan kalibrasi dijelaskan terencana.',
-    'Pemeliharaan preventif dan penanganan kerusakan ada; kalibrasi kurang.',
-    'Pemeliharaan benar sebagian.',
-    'Perawatan alat tidak sistematis.',
-    'Praktik berisiko terhadap kesiapan alat vital.',
-  ],
-  'qk-06-fi': [
-    'Asesmen fungsi, program rehabilitasi bertahap realistis, dan edukasi keluarga lengkap.',
-    'Asesmen dan program bertahap ada; edukasi keluarga kurang.',
-    'Program rehabilitasi benar sebagian.',
-    'Program tidak sistematis.',
-    'Salah prinsip rehabilitasi pasca-stroke.',
-  ],
-  'qk-06-an': [
-    'Checklist alat, monitoring standar sebelum-sesudah tindakan, dan kesiapan komplikasi awal lengkap.',
-    'Checklist dan monitoring standar ada; penanganan komplikasi kurang.',
-    'Persiapan benar sebagian.',
-    'Persiapan dan pemantauan tidak sistematis.',
-    'Praktik berisiko bagi keselamatan pasien anestesi.',
-  ],
-  'qk-06-ra': [
-    'Prinsip ALARA, penggunaan pelindung, dan pembatasan repetisi eksposur diterapkan konsisten.',
-    'ALARA dan pelindung ada; pembatasan eksposur kurang.',
-    'Proteksi benar sebagian.',
-    'Proteksi radiasi tidak sistematis.',
-    'Praktik berisiko paparan radiasi bagi pasien/petugas.',
-  ],
-  'qk-07-1': [
-    'Pengetahuan wilayah baik: sebaran fasilitas dan isu pelayanan daerah disebut dengan tepat.',
-    'Pengetahuan dasar wilayah ada; isu pelayanan kurang dalam.',
-    'Hanya memiliki pengetahuan sangat umum tentang wilayah.',
-    'Hampir tidak mengetahui wilayah penugasan.',
-    'Informasi mendasar salah atau tidak tahu sama sekali.',
-  ],
-  'qk-07-2': [
-    'Memahami transformasi primer, indikator kesehatan dasar, dan kaitannya dengan peran profesi.',
-    'Memahami arah pembangunan kesehatan nasional secara umum.',
-    'Jawaban sangat umum tanpa rujukan kebijakan.',
-    'Tidak memahami arah kebijakan kesehatan.',
-    'Salah konsep peran tenaga kesehatan nasional.',
-  ],
-  'qk-08-1': [
-    'Akar masalah teridentifikasi, langkah solusi runtut, dan hasil terukur.',
-    'Contoh nyata dengan langkah solusi baik; hasil kurang terukur.',
-    'Contoh umum tanpa hasil yang jelas.',
-    'Tidak dapat memberikan contoh.',
-    'Menghindari pertanyaan atau jawaban tidak relevan.',
-  ],
-  'qk-08-2': [
-    'Prioritas keselamatan pasien, alternatif alat/rujukan, dan pelaporan kerusakan dijawab cepat dan tepat.',
-    'Alternatif alat/rujukan ada; pelaporan kerusakan kurang.',
-    'Mencari alternatif saja tanpa prioritas keselamatan.',
-    'Bingung; tidak ada langkah yang bisa disebut.',
-    'Melanjutkan pemeriksaan tanpa penanganan yang aman.',
-  ],
-  'qk-09-1': [
-    'Menghargai peran tiap profesi, komunikasi terstruktur, dan contoh kolaborasi kasus nyata.',
-    'Kolaborasi baik; struktur komunikasi belum disebut.',
-    'Kerja sama umum; tanpa contoh kolaborasi.',
-    'Cenderung bekerja sendiri tanpa tim.',
-    'Menganggap peran profesi lain tidak diperlukan.',
-  ],
-  'qk-09-2': [
-    'Fokus pada kepentingan pasien, mediasi baik, dan kesepakatan berbasis data, disertai contoh.',
-    'Mediasi baik; dasar data kurang ditekankan.',
-    'Menyerah pada senioritas tanpa diskusi.',
-    'Menghindari konflik tanpa penyelesaian.',
-    'Memaksakan pendapat atau memicu konflik.',
-  ],
-  'qk-10-1': [
-    'Strategi adaptasi konkret, sikap terbuka terhadap budaya lokal, dan contoh nyata.',
-    'Adaptif dan terbuka; strategi belum rinci.',
-    'Menyesuaikan diri secara pasif.',
-    'Kesulitan beradaptasi tanpa solusi.',
-    'Menolak menyesuaikan diri dengan lingkungan baru.',
-  ],
-  'qk-10-2': [
-    'Contoh nyata, penyesuaian cara kerja, dan mutu pelayanan tetap terjaga.',
-    'Contoh nyata ada; aspek mutu tidak dibahas.',
-    'Pengalaman singkat tanpa penyesuaian cara kerja.',
-    'Tidak punya pengalaman dan tanpa strategi.',
-    'Menyerah pada keterbatasan lingkungan kerja.',
-  ],
-  'qk-11-1': [
-    'Kepatuhan jam kerja/jadwal piket dan komitmen saat tugas luar, disertai rekam jejak.',
-    'Disiplin baik; bukti rekam jejak kurang.',
-    'Disiplin cukup dengan catatan tertentu.',
-    'Pandangan longgar terhadap jam kerja.',
-    'Tidak menganggap disiplin penting.',
-  ],
-  'qk-11-2': [
-    'Solusi menjaga pelayanan, koordinasi atasan, dan dokumentasi kejadian disebut lengkap.',
-    'Solusi dan koordinasi ada; dokumentasi kurang.',
-    'Hanya menggantikan jaga tanpa koordinasi.',
-    'Membiarkan jaga pelayanan kosong.',
-    'Tidak peduli kelanjutan pelayanan.',
-  ],
-  'qk-12-1': [
-    'Empati, penjelasan yang jelas, dan upaya perbaikan alur pelayanan, disertai contoh.',
-    'Empati dan penjelasan baik; perbaikan alur kurang.',
-    'Hanya meminta maaf tanpa tindak lanjut.',
-    'Defensif saat menerima keluhan.',
-    'Mengabaikan keluhan pasien.',
-  ],
-  'qk-12-2': [
-    'Contoh konkret (lansia, ibu, penyandang disabilitas, kemiskinan) dengan tindakan nyata dan dampak.',
-    'Contoh nyata ada; tindakan kurang rinci.',
-    'Contoh umum tanpa situasi nyata.',
-    'Tidak memiliki contoh.',
-    'Sikap tidak empatik terhadap kelompok rentan.',
-  ],
-  'qk-13-1': [
-    'Peran nyata, pembagian tugas jelas, dan pencapaian kegiatan terukur.',
-    'Pengalaman memimpin ada; hasil kurang terukur.',
-    'Ikut kegiatan tanpa peran kepemimpinan.',
-    'Belum pernah memimpin dan belum siap.',
-    'Tidak tertarik memimpin atau mengoordinasikan.',
-  ],
-  'qk-13-2': [
-    'Inisiatif berbasis data dengan hasil perbaikan yang berkelanjutan.',
-    'Inisiatif nyata; hasil belum diukur atau belum berkelanjutan.',
-    'Inisiatif kecil tanpa kelanjutan.',
-    'Hanya menjalankan instruksi atasan.',
-    'Tidak melihat perlunya inisiatif perbaikan.',
-  ],
-  'qk-14-1': [
-    'Kesiapan realistis, rencana hunian dan transportasi jelas, serta komitmen tinggal selama penugasan.',
-    'Siap dengan rencana logistik sederhana.',
-    'Siap tetapi keraguan logistik cukup besar.',
-    'Belum memikirkan logistik penempatan.',
-    'Tidak siap atau menyertakan syarat berat.',
-  ],
-  'qk-14-2': [
-    'Rencana kontribusi konkret sesuai profesi (UKS, promotif-preventif, pelayanan poli) dan berkelanjutan.',
-    'Rencana kontribusi jelas namun masih umum.',
-    'Kontribusi belum dirancang.',
-    'Tidak memiliki rencana kontribusi.',
-    'Tidak berniat berkontribusi bagi masyarakat.',
-  ],
-  'qk-15-1': [
-    'Menyebut regulasi relevan (UU Kesehatan, PP, aturan organisasi profesi) dan kewajiban registrasi/STR dengan tepat.',
-    'Menyebut regulasi inti; detail kewajiban registrasi kurang.',
-    'Tahu ada regulasi tetapi tidak dapat menyebutkannya.',
-    'Tidak memahami regulasi praktik profesi.',
-    'Salah kaprah tentang aturan praktik profesi.',
-  ],
-  'qk-15-2': [
-    'Komunikasi asertif, tidak melaksanakan instruksi melanggar etik, dan melaporkan lewat jalur tepat.',
-    'Menolak dengan baik; jalur pelaporan kurang jelas.',
-    'Ragu menghadapi instruksi yang tidak etis.',
-    'Cenderung mengikuti instruksi meski bertentangan dengan etik.',
-    'Melaksanakan instruksi yang melanggar kode etik.',
-  ],
-};
-// Opsi rubrik sebuah pertanyaan; fallback generik bila rubrik khusus belum ada.
-const gwRubricFor = (q) => {
-  const arr = GW_RUBRIC[q.id];
-  const gen = [
-    'Jawaban lengkap sesuai indikator, disertai contoh pengalaman nyata dan hasil yang jelas.',
-    'Jawaban sesuai indikator dengan contoh nyata; penjelasan belum terlalu dalam.',
-    'Jawaban benar sebagian; contoh masih umum dan kurang spesifik.',
-    'Jawaban menyentuh indikator secara permukaan; tanpa contoh nyata.',
-    'Jawaban tidak sesuai indikator, salah konsep, atau menghindari pertanyaan.',
-  ];
-  return GW_BANDS.map((b, i) => ({
-    label: b.label, score: b.score,
-    desc: (arr && arr[i]) || gen[i],
-  }));
-};
 
 // INSERT multi-baris generik; kolom jsonb di-JSON.stringify lalu di-cast ::jsonb
 function multiInsert(table, columns, jsonCols, rows) {
@@ -932,11 +674,6 @@ function multiInsert(table, columns, jsonCols, rows) {
   };
 }
 
-// Array JS → literal TEXT[] Postgres ('{A,B}'). Nilai target profesi bebas
-// koma/kutip sehingga aman tanpa escaping.
-const pgTextArray = (arr) =>
-  '{' + (arr || []).map(v => String(v).trim()).filter(Boolean).join(',') + '}';
-
 // Pembentuk baris: samakan tipe kembali dari Postgres dengan bentuk objek UI
 const mapUser = (r) => ({
   id: r.id, username: r.username, password: r.password, role: r.role,
@@ -948,19 +685,6 @@ const mapUser = (r) => ({
 });
 const mapQuestion = (r) => ({
   id: r.id, text: r.text, category: r.category || 'Umum', created_at: r.created_at,
-  // Kolom baru penilaian wawancara (bisa null pada pertanyaan lama)
-  category_id: r.category_id || null,
-  code: r.code || null,
-  description: r.description || '',
-  weight: (r.weight == null || r.weight === '') ? 1 : Number(r.weight),
-  min_score: (r.min_score == null) ? 0 : Number(r.min_score),
-  max_score: (r.max_score == null) ? 100 : Number(r.max_score),
-  display_order: (r.display_order == null) ? 0 : Number(r.display_order),
-  target_professions: Array.isArray(r.target_professions) ? r.target_professions : [],
-  rubric_options: Array.isArray(r.rubric_options) ? r.rubric_options : [],
-  is_active: r.is_active === undefined ? true : !!r.is_active,
-  category_name: r.category_name || null,
-  updated_at: r.updated_at || null,
 });
 const mapAssignment = (r) => ({
   id: r.id, participant_id: r.participant_id, interviewer_id: r.interviewer_id,
@@ -995,10 +719,8 @@ const mapApplicantAssignment = (r) => ({
   assigned_by: r.assigned_by || null, assigned_at: r.assigned_at || null,
   assigned_updated: r.assigned_updated || null,
   scheduled_at: r.scheduled_at || null,
-  n_soal: (r.n_soal == null ? 0 : Number(r.n_soal)),
-  result_total: (r.result_total == null || r.result_total === '') ? null : Number(r.result_total),
-  result_status: r.result_status || null,
-  w_status: r.w_status || 'belum', // belum | sedang | sudah (pelaksanaan wawancara)
+  n_nilai_total: (r.n_nilai_total == null ? 0 : Number(r.n_nilai_total)), // jumlah nilai (semua penilai)
+  n_final: (r.n_final == null ? 0 : Number(r.n_final)),                   // penilaian difinalisasi
 });
 const mapMyApplicant = (r) => ({
   id: r.id, name: r.name, username: r.username, photo: r.photo || null,
@@ -1006,10 +728,9 @@ const mapMyApplicant = (r) => ({
   education: r.education || '', biodata_completed: !!r.biodata_completed,
   unit_id: r.unit_id, unit_name: r.unit_name,
   assignment_id: r.assignment_id || null, scheduled_at: r.scheduled_at || null,
-  n_soal: (r.n_soal == null ? 0 : Number(r.n_soal)),
-  result_total: (r.result_total == null || r.result_total === '') ? null : Number(r.result_total),
-  result_status: r.result_status || null,
-  w_status: r.w_status || 'belum',
+  n_dinilai: (r.n_dinilai == null ? 0 : Number(r.n_dinilai)),
+  status_penilaian: r.status_penilaian || 'draft',
+  finalized_at: r.finalized_at || null,
 });
 const mapAudit = (r) => ({
   id: r.id, actor_id: r.actor_id, actor_name: r.actor_name, actor_role: r.actor_role,
@@ -1039,52 +760,6 @@ const mapApplicantProfile = (r) => ({
   applicant_email: r.applicant_email || '', account_photo: r.account_photo || null,
   biodata_completed: !!r.biodata_completed,
   unit_id: r.unit_id || null, unit_name: r.unit_name || null,
-});
-
-const mapCategory = (r) => ({
-  id: r.id, code: r.code, name: r.name, description: r.description || '',
-  display_order: (r.display_order == null) ? 0 : Number(r.display_order),
-  is_active: !!r.is_active, created_at: r.created_at, updated_at: r.updated_at,
-  n_questions: (r.n_questions == null) ? null : Number(r.n_questions),
-});
-const mapPanelRow = (r) => ({
-  id: r.id, applicant_id: r.applicant_id, examiner_id: r.examiner_id,
-  examiner_name: r.examiner_name || null, examiner_username: r.examiner_username || null,
-  examiner_photo: r.examiner_photo || null,
-  session_id: r.session_id || null, session_status: r.session_status || null,
-  session_total: (r.session_total == null || r.session_total === '') ? null : Number(r.session_total),
-  finalized_at: r.finalized_at || null, updated_at: r.updated_at || null,
-});
-const mapSession = (r) => ({
-  id: r.id, applicant_id: r.applicant_id, examiner_id: r.examiner_id,
-  status: r.status || 'draft', notes: r.notes || '',
-  recommendation: r.recommendation || null,
-  total_score: (r.total_score == null || r.total_score === '') ? null : Number(r.total_score),
-  weight_sum: (r.weight_sum == null || r.weight_sum === '') ? null : Number(r.weight_sum),
-  finalized_at: r.finalized_at || null,
-  reopened_at: r.reopened_at || null, reopen_reason: r.reopen_reason || '',
-  reopen_count: (r.reopen_count == null) ? 0 : Number(r.reopen_count),
-  reopened_by_name: r.reopened_by_name || null,
-  created_at: r.created_at, updated_at: r.updated_at,
-});
-const mapScore = (r) => ({
-  id: r.id, session_id: r.session_id, applicant_id: r.applicant_id,
-  examiner_id: r.examiner_id, question_id: r.question_id,
-  score: (r.score == null || r.score === '') ? null : Number(r.score),
-  note: r.note || '', created_at: r.created_at, updated_at: r.updated_at,
-});
-const mapRekapRow = (r) => ({
-  applicant_id: r.applicant_id,
-  applicant_name: r.applicant_name, applicant_username: r.applicant_username,
-  applicant_photo: r.applicant_photo || null,
-  unit_id: r.unit_id || null, unit_name: r.unit_name || null,
-  profesi: r.profesi || '', nama_formasi: r.nama_formasi || '', kode_formasi: r.kode_formasi || '',
-  panel: (r.panel || []).map(mapPanelRow),
-  n_final: (r.n_final == null) ? 0 : Number(r.n_final),
-  n_panel: (r.n_panel == null) ? 0 : Number(r.n_panel),
-  total: (r.total == null || r.total === '') ? null : Number(r.total),
-  average: (r.average == null || r.average === '') ? null : Number(r.average),
-  complete: !!r.complete,
 });
 
 const NeonDB = {
@@ -1199,6 +874,56 @@ NeonDB.ensureSchemaAndSeed = async function () {
   // units kosong — unit yang dihapus superadmin tidak "hidup" kembali).
   // Diletakkan sebelum pemeriksaan users agar tetap dieksekusi pada database
   // yang sudah berisi data aplikasi.
+  // Urutan seed PENTING: users lebih dulu karena examiner_unit_assignments
+  // dan applicant_unit_assignments memiliki FOREIGN KEY ke users(id) —
+  // pada database kosong segar, seed penugasan sebelum users selalu gagal FK.
+  const n = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'users')).rows[0].n;
+  if (n === 0) {
+    const insUsers = multiInsert('users',
+    ['id', 'username', 'password', 'role', 'name', 'email', 'phone', 'address',
+     'education', 'photo', 'biodata_completed', 'created_at'], [],
+    SEED_USERS.map(u => ({
+      id: u[0], username: u[1], password: u[2], role: u[3], name: u[4],
+      email: u[5], phone: u[6], address: u[7], education: u[8],
+      photo: u[9], biodata_completed: u[10],
+      created_at: daysAgo(u[11], u[12]),
+    })));
+  await this.query(insUsers.text, insUsers.params);
+
+  // Migrasi instrumen wawancara v2: pastikan TEPAT 25 pertanyaan instrumen
+  // baru aktif. Pertanyaan lama (q-1..q-10) dihapus dari master; data hasil
+  // lama pada tabel results (JSONB skor berdasarkan id soal lama) TIDAK
+  // disentuh dan tetap tersimpan sebagai data historis. Migrasi idempoten:
+  // bila 25 soal v2 sudah lengkap, master tidak diubah.
+  const nIW = (await this.query(
+    'SELECT count(*)::int AS n FROM ' + T + 'questions WHERE id IN (' +
+    INSTRUMEN_25.map((_, i) => '$' + (i + 1)).join(',') + ')',
+    INSTRUMEN_25.map(x => x.id))).rows[0].n;
+  if (nIW !== INSTRUMEN_25.length) {
+    await this.query('DELETE FROM ' + T + 'questions');
+    const insQ = multiInsert('questions', ['id', 'text', 'category', 'created_at'], [],
+      INSTRUMEN_25.map((x, i) => ({
+        id: x.id, text: x.teks, category: INSTRUMEN_KELOMPOK[x.kelompok].replace(/^[A-E]\. /, ''),
+        created_at: daysAgo(0, 15 * 24 - (i + 1) * 3),
+      })));
+    await this.query(insQ.text, insQ.params);
+  }
+
+  const insA = multiInsert('assignments',
+    ['id', 'participant_id', 'interviewer_id', 'question_ids', 'created_at', 'updated_at'],
+    ['question_ids'],
+    [
+      // Instrumen kini BAKU 25 soal untuk semua peserta; question_ids tidak
+      // lagi dipilih per peserta (dibiarkan kosong, kolom hanya historis).
+      { id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
+        question_ids: [], created_at: daysAgo(2), updated_at: daysAgo(2) },
+      { id: 'a-2', participant_id: 'u-dewi', interviewer_id: 'u-budi',
+        question_ids: [], created_at: daysAgo(1), updated_at: daysAgo(1) },
+    ]);
+  await this.query(insA.text, insA.params);
+
+  // Unit formasi + contoh penugasan awal (idempoten; seed hanya bila tabel
+  // units kosong — unit yang dihapus superadmin tidak "hidup" kembali).
   const nU = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'units')).rows[0].n;
   if (nU === 0) {
     const insU = multiInsert('units', ['id', 'name'], [],
@@ -1221,64 +946,6 @@ NeonDB.ensureSchemaAndSeed = async function () {
       ]);
     await this.query(insP.text, insP.params);
   }
-
-  // Master kategori & pertanyaan wawancara (modul penilaian multi-pewawancara)
-  // — seed hanya bila master kategori masih kosong; database yang sudah diisi
-  // (mis. lewat migrations/001) tidak di-seed ulang.
-  const nKat = (await this.query(
-    'SELECT count(*)::int AS n FROM ' + T + 'question_categories')).rows[0].n;
-  if (nKat === 0) {
-    const insKat = multiInsert('question_categories',
-      ['id', 'code', 'name', 'description', 'display_order'], [], SEED_CATEGORIES);
-    await this.query(insKat.text, insKat.params);
-
-    const qwParams = [];
-    const qwTuples = SEED_QUESTIONS_WAWANCARA.map(q => {
-      const vals = [q.id, q.code, q.text, q.category, q.category_id, q.description,
-        q.weight, q.min_score, q.max_score, q.display_order,
-        pgTextArray(q.target_professions), q.is_active !== false,
-        JSON.stringify(GW_RUBRIC[q.id] || [])];
-      return '(' + vals.map(v => { qwParams.push(v); return '$' + qwParams.length; }).join(', ') + ')';
-    });
-    await this.query(
-      'INSERT INTO ' + T + 'questions ' +
-      '(id, code, text, category, category_id, description, weight, min_score, max_score, ' +
-      'display_order, target_professions, is_active, rubric_options) VALUES ' + qwTuples.join(', ') +
-      ' ON CONFLICT DO NOTHING', qwParams);
-  }
-
-  const n = (await this.query('SELECT count(*)::int AS n FROM ' + T + 'users')).rows[0].n;
-  if (n === 0) {
-    const insUsers = multiInsert('users',
-    ['id', 'username', 'password', 'role', 'name', 'email', 'phone', 'address',
-     'education', 'photo', 'biodata_completed', 'created_at'], [],
-    SEED_USERS.map(u => ({
-      id: u[0], username: u[1], password: u[2], role: u[3], name: u[4],
-      email: u[5], phone: u[6], address: u[7], education: u[8],
-      photo: u[9], biodata_completed: u[10],
-      created_at: daysAgo(u[11], u[12]),
-    })));
-  await this.query(insUsers.text, insUsers.params);
-
-  const insQ = multiInsert('questions', ['id', 'text', 'category', 'created_at'], [],
-    SEED_QUESTIONS.map((x, i) => ({
-      id: x[0], text: x[1], category: x[2],
-      created_at: daysAgo(0, 15 * 24 - (i + 1) * 3),
-    })));
-  await this.query(insQ.text, insQ.params);
-
-  const insA = multiInsert('assignments',
-    ['id', 'participant_id', 'interviewer_id', 'question_ids', 'created_at', 'updated_at'],
-    ['question_ids'],
-    [
-      { id: 'a-1', participant_id: 'u-andi', interviewer_id: 'u-siti',
-        question_ids: ['q-1', 'q-2', 'q-4', 'q-7', 'q-10'],
-        created_at: daysAgo(2), updated_at: daysAgo(2) },
-      { id: 'a-2', participant_id: 'u-dewi', interviewer_id: 'u-budi',
-        question_ids: ['q-3', 'q-5', 'q-6', 'q-8'],
-        created_at: daysAgo(1), updated_at: daysAgo(1) },
-    ]);
-  await this.query(insA.text, insA.params);
 
   const scores = { 'q-1': 85, 'q-2': 80, 'q-4': 75, 'q-7': 88, 'q-10': 78 };
   const insR = multiInsert('results',
@@ -1555,45 +1222,333 @@ const API = {
     return res.rows.map(mapQuestion);
   },
 
-  async createQuestion(p) {
-    requireSuperadmin();
-    const res = await NeonDB.query(
-      'INSERT INTO ' + DB_SCHEMA + '.questions (id, text, category, created_at) ' +
-      'VALUES ($1,$2,$3,NOW()) RETURNING *',
-      [uid(), p.text.trim(), p.category || 'Umum']);
-    return mapQuestion(res.rows[0]);
+  /* ================== INSTRUMEN & PENILAIAN WAWANCARA (v2, skala 10-100) ==================
+     Instrumen BAKU 25 soal (5 kelompok A-E) — tidak di-CRUD lewat aplikasi agar
+     terstandarisasi. Rubrik spesifik per soal berasal dari konstanta INSTRUMEN_25.
+     Penilaian tersimpan per (peserta, pewawancara, pertanyaan) pada
+     interview_scores: UNIQUE tiga kolom mencegah duplikasi, CHECK 10..100
+     menolak nilai di luar rentang di level database, dan setiap pewawancara
+     memiliki penilaian yang independen. Nilai akhir = total / 25, selalu
+     dihitung ulang dari data yang tersimpan di database. Finalisasi hanya sah
+     bila seluruh 25 pertanyaan telah bernilai. */
+
+  /* Validasi nilai server-side: hanya bilangan bulat 10..100 kelipatan 10 */
+  _validScore(v) {
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 10 || n > 100 || n % 10 !== 0) {
+      throw new Error('Nilai tidak valid: hanya 10, 20, 30, 40, 50, 60, 70, 80, 90, atau 100 yang diperbolehkan (skala 10-100).');
+    }
+    return n;
   },
 
-  async updateQuestion(id, patch) {
-    requireSuperadmin();
-    const res = await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.questions SET text = $1, category = $2 WHERE id = $3 RETURNING *',
-      [patch.text, patch.category || 'Umum', id]);
-    if (!res.rows[0]) throw new Error('Pertanyaan tidak ditemukan.');
-    return mapQuestion(res.rows[0]);
+  /* Validasi hak menilai: pewawancara hanya pelamar pada unit penugasan
+     aktifnya (interviewer dipaksa = sesi); superadmin penuh; peserta ditolak. */
+  async _scoreAccess(participant_id) {
+    const u = requireActor();
+    if (u.role === 'pewawancara') {
+      await assertExaminerCanAccess(participant_id);
+      return u;
+    }
+    if (u.role !== 'superadmin') {
+      throw new Error('Akses ditolak: penilaian hanya untuk Pewawancara dan Superadmin.');
+    }
+    return u;
   },
 
-  /* Hapus pertanyaan + bersihkan referensinya di penugasan & hasil */
-  async deleteQuestion(id) {
-    requireSuperadmin();
-    await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.assignments ' +
-      "SET question_ids = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) " +
-      'FROM jsonb_array_elements_text(question_ids) AS x(e) WHERE e <> $1), ' +
-      'updated_at = NOW() ' +
-      'WHERE question_ids @> to_jsonb($1::text)', [id]);
-
+  /* Muat baris penilaian (peserta × pewawancara) — null bila belum ada */
+  async _getAssessmentRow(participant_id, interviewer_id) {
     const res = await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.results SET scores = scores - $1, updated_at = NOW() ' +
-      'WHERE scores ? $1 RETURNING id, scores', [id]);
-    for (const row of res.rows) {
-      const vals = Object.values(row.scores || {}).filter(v => typeof v === 'number');
-      await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.results SET total = $2 WHERE id = $1',
-        [row.id, avgOf(vals)]);
+      'SELECT * FROM ' + DB_SCHEMA + '.interview_assessments ' +
+      'WHERE participant_id = $1 AND interviewer_id = $2 LIMIT 1',
+      [participant_id, interviewer_id]);
+    return res.rows[0] || null;
+  },
+
+  /* Progres & nilai dari data yang TERSIMPAN (otoritatif, bukan cache UI) */
+  async _assessmentProgress(participant_id, interviewer_id) {
+    const res = await NeonDB.query(
+      'SELECT count(*)::int AS n, COALESCE(sum(score),0)::int AS total, ' +
+      'COALESCE(ROUND(avg(score)::numeric, 2), 0)::float8 AS avg ' +
+      'FROM ' + DB_SCHEMA + '.interview_scores ' +
+      'WHERE participant_id = $1 AND interviewer_id = $2',
+      [participant_id, interviewer_id]);
+    const r = res.rows[0];
+    return { n: Number(r.n || 0), total: Number(r.total || 0), avg: Number(r.avg || 0) };
+  },
+
+  /* Daftar peserta tanggung jawab (unit penugasan aktif) + progres penilaian
+     milik penilai (pewawancara = sesi; superadmin = idnya sendiri). Data
+     progres pewawancara lain untuk Superadmin diambil via
+     listAssessmentSummaries dan digabungkan di tampilan. */
+  async listCandidates() {
+    const u = requireActor();
+    if (u.role === 'peserta') {
+      throw new Error('Akses ditolak: menu Penilaian Wawancara hanya untuk Pewawancara dan Superadmin.');
+    }
+    const params = [u.id];
+    let where = '';
+    if (u.role === 'pewawancara') {
+      where = 'AND aua.unit_id IN (SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
+        "WHERE examiner_id = $1 AND status = 'aktif')";
+    }
+    const res = await NeonDB.query(
+      'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.biodata_completed, ' +
+      'aua.unit_id, un.name AS unit_name, ap.nama_formasi, ap.kode_formasi, ' +
+      'a.scheduled_at, ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0) AS n_dinilai, ' +
+      'COALESCE((SELECT sum(s.score) FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0)::int AS total_nilai, ' +
+      'asm.status AS status_penilaian, asm.finalized_at ' +
+      'FROM ' + DB_SCHEMA + '.users us ' +
+      'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
+      'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments asm ' +
+      'ON asm.participant_id = us.id AND asm.interviewer_id = $1 ' +
+      "WHERE us.role = 'peserta' " + where +
+      ' ORDER BY us.name', params);
+    return res.rows.map(r => ({
+      id: r.id, name: r.name, username: r.username, photo: r.photo || null,
+      email: r.email || '', phone: r.phone || '',
+      biodata_completed: !!r.biodata_completed,
+      unit_id: r.unit_id, unit_name: r.unit_name,
+      nama_formasi: r.nama_formasi || '', kode_formasi: r.kode_formasi || '',
+      scheduled_at: r.scheduled_at || null,
+      n_dinilai: Number(r.n_dinilai || 0), total_nilai: Number(r.total_nilai || 0),
+      status_penilaian: r.status_penilaian || 'draft',
+      finalized_at: r.finalized_at || null,
+    }));
+  },
+
+  /* Ringkasan penilaian per (peserta × pewawancara) — role-aware:
+     superadmin → seluruh penilaian (pemantauan & rekapitulasi)
+     pewawancara → hanya penilaiannya sendiri
+     peserta → hanya penilaian FINAL atas dirinya */
+  async listAssessmentSummaries() {
+    const u = requireActor();
+    const params = [];
+    let where = '';
+    if (u.role === 'pewawancara') {
+      params.push(u.id);
+      where = 'WHERE s.interviewer_id = $1';
+    } else if (u.role === 'peserta') {
+      params.push(u.id);
+      where = 'WHERE s.participant_id = $1 AND a.status = ' + "'final'";
+    }
+    const res = await NeonDB.query(
+      'SELECT s.participant_id, s.interviewer_id, ' +
+      'us_p.name AS participant_name, us_p.username AS participant_username, ' +
+      'us_p.photo AS participant_photo, us_w.name AS interviewer_name, ' +
+      'count(*)::int AS n_dinilai, sum(s.score)::int AS total_nilai, ' +
+      'ROUND(avg(s.score)::numeric, 2)::float8 AS avg_nilai, ' +
+      'a.status AS status_penilaian, a.finalized_at, a.updated_at AS last_save, a.notes ' +
+      'FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'JOIN ' + DB_SCHEMA + '.users us_p ON us_p.id = s.participant_id ' +
+      'JOIN ' + DB_SCHEMA + '.users us_w ON us_w.id = s.interviewer_id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments a ' +
+      'ON a.participant_id = s.participant_id AND a.interviewer_id = s.interviewer_id ' +
+      where + ' GROUP BY s.participant_id, s.interviewer_id, us_p.name, us_p.username, ' +
+      'us_p.photo, us_w.name, a.status, a.finalized_at, a.updated_at, a.notes ' +
+      'ORDER BY us_p.name, us_w.name', params);
+    return res.rows.map(r => ({
+      participant_id: r.participant_id, interviewer_id: r.interviewer_id,
+      participant_name: r.participant_name || '', participant_username: r.participant_username || '',
+      participant_photo: r.participant_photo || null, interviewer_name: r.interviewer_name || '',
+      n_dinilai: Number(r.n_dinilai || 0), total_nilai: Number(r.total_nilai || 0),
+      avg_nilai: r.avg_nilai == null ? null : Number(r.avg_nilai),
+      status_penilaian: r.status_penilaian || 'draft',
+      finalized_at: r.finalized_at || null, last_save: r.last_save || null,
+      notes: r.notes || '',
+    }));
+  },
+
+  /* Satu penilaian lengkap: identitas peserta, formasi, 25 pertanyaan (id),
+     nilai tersimpan, status, catatan, dan progres. Akses: pewawancara hanya
+     penilaian atas nama dirinya untuk pelamar unit penugasannya; peserta
+     hanya penilaian final dirinya; superadmin penuh. */
+  async getAssessment(participant_id, interviewer_id) {
+    const u = requireActor();
+    if (u.role === 'peserta') {
+      if (participant_id !== u.id) {
+        throw new Error('Akses ditolak: peserta hanya dapat melihat hasil dirinya.');
+      }
+      interviewer_id = interviewer_id || null;
+    } else if (u.role === 'pewawancara') {
+      if (interviewer_id !== u.id) {
+        throw new Error('Akses ditolak: Anda hanya dapat membuka penilaian atas nama Anda sendiri.');
+      }
+      await assertExaminerCanAccess(participant_id);
+    } else if (u.role !== 'superadmin') {
+      throw new Error('Akses ditolak.');
+    }
+    const pesertaRes = await NeonDB.query(
+      'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.address, ' +
+      'us.education, us.biodata_completed, aua.unit_id, un.name AS unit_name, ' +
+      'ap.nama_formasi, ap.kode_formasi, ap.jenis_tenaga, ap.profesi, ap.no_registrasi ' +
+      'FROM ' + DB_SCHEMA + '.users us ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
+      'WHERE us.id = $1 LIMIT 1', [participant_id]);
+    if (!pesertaRes.rows[0]) throw new Error('Peserta tidak ditemukan.');
+    const questionsRes = await NeonDB.query(
+      'SELECT id, text, category FROM ' + DB_SCHEMA + '.questions ORDER BY id');
+    const scoresRes = await NeonDB.query(
+      'SELECT question_id, score FROM ' + DB_SCHEMA + '.interview_scores ' +
+      'WHERE participant_id = $1 AND interviewer_id = $2',
+      [participant_id, interviewer_id]);
+    const scores = {};
+    scoresRes.rows.forEach(r => { scores[r.question_id] = Number(r.score); });
+    const row = await this._getAssessmentRow(participant_id, interviewer_id);
+    const progress = await this._assessmentProgress(participant_id, interviewer_id);
+    const p = pesertaRes.rows[0];
+    return {
+      peserta: {
+        id: p.id, name: p.name, username: p.username, photo: p.photo || null,
+        email: p.email || '', phone: p.phone || '', address: p.address || '',
+        education: p.education || '', biodata_completed: !!p.biodata_completed,
+        unit_id: p.unit_id || null, unit_name: p.unit_name || null,
+        nama_formasi: p.nama_formasi || '', kode_formasi: p.kode_formasi || '',
+        jenis_tenaga: p.jenis_tenaga || '', profesi: p.profesi || '',
+        no_registrasi: p.no_registrasi || '',
+      },
+      questions: questionsRes.rows.map(mapQuestion),
+      scores: scores,
+      assessment: row ? {
+        status: row.status || 'draft', finalized_at: row.finalized_at || null,
+        notes: row.notes || '', updated_at: row.updated_at,
+      } : null,
+      progress: progress,
+    };
+  },
+
+  /* Simpan penilaian: nilai per pertanyaan (upsert UNIQUE peserta×pewawancara×
+     soal) + catatan. Validasi berlapis: nilai harus 10..100 kelipatan 10,
+     id pertanyaan harus ada di master (anti-tamper), pewawancara dipaksa
+     menilai atas nama dirinya pada pelamar unit penugasannya. Penilaian yang
+     sudah FINAL terkunci bagi pewawancara; Superadmin dapat mengoreksi
+     (setiap perubahan tercatat di audit log). Mengembalikan progres baru
+     yang dihitung ulang dari database. */
+  async saveAssessment({ participant_id, interviewer_id, scores, notes }) {
+    const u = await this._scoreAccess(participant_id);
+    if (u.role === 'pewawancara') interviewer_id = u.id;
+    if (!interviewer_id) throw new Error('Pewawancara penilai harus ditentukan.');
+
+    const row = await this._getAssessmentRow(participant_id, interviewer_id);
+    const isFinal = !!(row && row.status === 'final');
+
+    const qRes = await NeonDB.query('SELECT id FROM ' + DB_SCHEMA + '.questions');
+    const validQ = new Set(qRes.rows.map(r => r.id));
+    const pairs = [];
+    const input = scores || {};
+    Object.keys(input).forEach(qid => {
+      if (!validQ.has(qid)) {
+        throw new Error('Pertanyaan tidak dikenal: ' + qid + '. Nilai hanya dapat disimpan untuk pertanyaan instrumen resmi.');
+      }
+      pairs.push([qid, this._validScore(input[qid])]);
+    });
+
+    let corrected = false;
+    let oldVals = {};
+    if (isFinal) {
+      if (u.role !== 'superadmin') {
+        throw new Error('Penilaian ini sudah difinalisasi dan tidak dapat diubah oleh Pewawancara. ' +
+          'Ajukan permohonan koreksi kepada Superadmin.');
+      }
+      corrected = true;
+      // Nilai lama dibaca SEBELUM penulisan agar audit log mencatat old → new
+      if (pairs.length) {
+        const oldRes = await NeonDB.query(
+          'SELECT question_id, score FROM ' + DB_SCHEMA + '.interview_scores ' +
+          'WHERE participant_id = $1 AND interviewer_id = $2 AND question_id = ANY($3)',
+          [participant_id, interviewer_id, pairs.map(([q]) => q)]);
+        oldRes.rows.forEach(r => { oldVals[r.question_id] = Number(r.score); });
+      }
     }
 
-    await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [id]);
+    for (const [qid, score] of pairs) {
+      await NeonDB.query(
+        'INSERT INTO ' + DB_SCHEMA + '.interview_scores ' +
+        '(id, participant_id, interviewer_id, question_id, score, created_at, updated_at) ' +
+        'VALUES ($1,$2,$3,$4,$5,NOW(),NOW()) ' +
+        'ON CONFLICT (participant_id, interviewer_id, question_id) DO UPDATE SET ' +
+        'score = EXCLUDED.score, updated_at = NOW()',
+        [uid(), participant_id, interviewer_id, qid, score]);
+    }
+    if (!row) {
+      await NeonDB.query(
+        'INSERT INTO ' + DB_SCHEMA + '.interview_assessments ' +
+        '(id, participant_id, interviewer_id, status, notes, created_at, updated_at) ' +
+        "VALUES ($1,$2,$3,'draft',$4,NOW(),NOW()) " +
+        'ON CONFLICT (participant_id, interviewer_id) DO UPDATE SET ' +
+        'notes = EXCLUDED.notes, updated_at = NOW()',
+        [uid(), participant_id, interviewer_id, notes || '']);
+    } else {
+      await NeonDB.query(
+        'UPDATE ' + DB_SCHEMA + '.interview_assessments SET notes = $3, updated_at = NOW() ' +
+        'WHERE participant_id = $1 AND interviewer_id = $2',
+        [participant_id, interviewer_id, notes !== undefined ? notes : (row.notes || '')]);
+    }
+    // Catatan koreksi nilai final (Superadmin) — nilai lama → nilai baru
+    if (corrected && pairs.length) {
+      auditLog('assessment_correct', 'interview_scores', participant_id + '/' + interviewer_id,
+        { participant_id, interviewer_id,
+          nilai_dikoreksi: pairs.map(([q, v]) => q + ': ' +
+            (oldVals[q] !== undefined ? oldVals[q] : '-') + ' → ' + v),
+          oleh: u.username });
+    } else {
+      auditLog('assessment_save', 'interview_scores', participant_id + '/' + interviewer_id,
+        { participant_id, interviewer_id, jumlah_nilai: pairs.length, oleh: u.username });
+    }
+    return await this._assessmentProgress(participant_id, interviewer_id);
+  },
+
+  /* Finalisasi: hanya sah bila tepat 25 pertanyaan telah bernilai (dicek di
+     database, bukan di frontend). Pewawancara memfinalisasi penilaiannya
+     sendiri; superadmin atas nama pewawancara mana pun. */
+  async finalizeAssessment({ participant_id, interviewer_id }) {
+    const u = await this._scoreAccess(participant_id);
+    if (u.role === 'pewawancara') interviewer_id = u.id;
+    if (!interviewer_id) throw new Error('Pewawancara penilai harus ditentukan.');
+    const progress = await this._assessmentProgress(participant_id, interviewer_id);
+    if (progress.n < 25) {
+      throw new Error('Finalisasi ditolak: baru ' + progress.n + '/25 pertanyaan dinilai. ' +
+        'Nilai seluruh 25 pertanyaan terlebih dahulu.');
+    }
+    const row = await this._getAssessmentRow(participant_id, interviewer_id);
+    if (row) {
+      await NeonDB.query(
+        'UPDATE ' + DB_SCHEMA + '.interview_assessments ' +
+        "SET status = 'final', finalized_at = NOW(), updated_at = NOW() " +
+        'WHERE participant_id = $1 AND interviewer_id = $2',
+        [participant_id, interviewer_id]);
+    } else {
+      await NeonDB.query(
+        'INSERT INTO ' + DB_SCHEMA + '.interview_assessments ' +
+        "(id, participant_id, interviewer_id, status, finalized_at, notes, created_at, updated_at) " +
+        "VALUES ($1,$2,$3,'final',NOW(),'',NOW(),NOW())",
+        [uid(), participant_id, interviewer_id]);
+    }
+    auditLog('assessment_finalize', 'interview_assessments', participant_id + '/' + interviewer_id,
+      { participant_id, interviewer_id, total: progress.total, avg: progress.avg, oleh: u.username });
+    return await this._assessmentProgress(participant_id, interviewer_id);
+  },
+
+  /* Buka finalisasi (Superadmin saja) untuk koreksi — tercatat di audit log */
+  async reopenAssessment(participant_id, interviewer_id) {
+    const u = requireSuperadmin();
+    const row = await this._getAssessmentRow(participant_id, interviewer_id);
+    if (!row || row.status !== 'final') throw new Error('Penilaian ini tidak sedang berstatus final.');
+    await NeonDB.query(
+      'UPDATE ' + DB_SCHEMA + '.interview_assessments ' +
+      "SET status = 'draft', finalized_at = NULL, updated_at = NOW() " +
+      'WHERE participant_id = $1 AND interviewer_id = $2',
+      [participant_id, interviewer_id]);
+    auditLog('assessment_reopen', 'interview_assessments', participant_id + '/' + interviewer_id,
+      { participant_id, interviewer_id, oleh: u.username });
+    return true;
   },
 
   /* ASSIGNMENTS — role-aware (pembatasan di SQL):
@@ -1619,32 +1574,13 @@ const API = {
     return res.rows.map(mapAssignment);
   },
 
-  async saveAssignment({ participant_id, interviewer_id, question_ids, scheduled_at }) {
-    const u = requireActor();
-    if (u.role === 'pewawancara') {
-      // Validasi hak akses di lapisan data + paksa pewawancara = sesi aktif
-      // (tidak bisa menyimpan atas nama pewawancara lain).
-      await assertExaminerCanAccess(participant_id);
-      interviewer_id = u.id;
-    } else if (u.role !== 'superadmin') {
-      throw new Error('Akses ditolak: hanya pewawancara/superadmin yang menetapkan soal.');
-    }
-    const res = await NeonDB.query(
-      'INSERT INTO ' + DB_SCHEMA + '.assignments ' +
-      '(id, participant_id, interviewer_id, question_ids, scheduled_at, created_at, updated_at) ' +
-      'VALUES ($1,$2,$3,$4::jsonb,$5,NOW(),NOW()) ' +
-      'ON CONFLICT (participant_id) DO UPDATE SET ' +
-      'interviewer_id = EXCLUDED.interviewer_id, question_ids = EXCLUDED.question_ids, ' +
-      'scheduled_at = EXCLUDED.scheduled_at, updated_at = NOW() RETURNING *',
-      [uid(), participant_id, interviewer_id, JSON.stringify(question_ids), scheduled_at || null]);
-    const row = mapAssignment(res.rows[0]);
-    auditLog('assignment_save', 'assignments', row.id,
-      { participant_id, interviewer_id: row.interviewer_id,
-        jumlah_soal: (question_ids || []).length, scheduled_at: row.scheduled_at });
-    return row;
-  },
+  /* Penugasan lama (pemilihan soal per peserta) TIDAK DIGUNAKAN LAGI:
+     instrumen kini baku 25 soal untuk semua peserta. Baris assignments tetap
+     dipertahankan untuk jadwal/informasi; saveAssignment lama dihapus. */
 
-  /* RESULTS — role-aware (pembatasan di SQL) */
+  /* RESULTS (LEGACY/HISTORIS) — dibaca hanya untuk data historis sebelum
+     migrasi instrumen (Ekspor JSON). Penilaian aktif memakai tabel
+     interview_scores/interview_assessments — tidak ada penulisan baru. */
   async listResults() {
     const u = requireActor();
     if (u.role === 'superadmin') {
@@ -1662,734 +1598,6 @@ const API = {
     const res = await NeonDB.query(
       'SELECT * FROM ' + DB_SCHEMA + '.results WHERE participant_id = $1', [u.id]);
     return res.rows.map(mapResult);
-  },
-
-  async saveResult({ participant_id, interviewer_id, assignment_id, scores, total, notes, status }) {
-    const u = requireActor();
-    if (u.role === 'pewawancara') {
-      // Pewawancara hanya boleh menilai pelamar pada unit penugasan aktifnya
-      await assertExaminerCanAccess(participant_id);
-      interviewer_id = u.id;
-    } else if (u.role !== 'superadmin') {
-      throw new Error('Akses ditolak: hanya pewawancara/superadmin yang menilai.');
-    }
-    const res = await NeonDB.query(
-      'INSERT INTO ' + DB_SCHEMA + '.results ' +
-      '(id, assignment_id, participant_id, interviewer_id, scores, total, notes, status, created_at, updated_at) ' +
-      'VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,NOW(),NOW()) ' +
-      'ON CONFLICT (participant_id) DO UPDATE SET ' +
-      'assignment_id = EXCLUDED.assignment_id, interviewer_id = EXCLUDED.interviewer_id, ' +
-      'scores = EXCLUDED.scores, total = EXCLUDED.total, notes = EXCLUDED.notes, ' +
-      'status = EXCLUDED.status, updated_at = NOW() RETURNING *',
-      [uid(), assignment_id || null, participant_id, interviewer_id,
-       JSON.stringify(scores || {}), total, notes || '', status]);
-    const row = mapResult(res.rows[0]);
-    auditLog('result_save', 'results', row.id,
-      { participant_id, interviewer_id: row.interviewer_id, total: row.total, status: row.status });
-    return row;
-  },
-
-  async deleteResult(id) {
-    requireSuperadmin();
-    await NeonDB.query('DELETE FROM ' + DB_SCHEMA + '.results WHERE id = $1', [id]);
-  },
-
-  /* ====================== MASTER KATEGORI PERTANYAAN ======================
-     Dikelola Superadmin pada menu Kelola Pertanyaan. Semua role yang sudah
-     login boleh MEMBACA (form penilaian pewawancara membutuhkan daftar
-     kategori); perubahan data hanya Superadmin. */
-
-  async listCategories() {
-    requireActor();
-    const res = await NeonDB.query(
-      'SELECT c.*, (SELECT count(*)::int FROM ' + DB_SCHEMA + '.questions q ' +
-      'WHERE q.category_id = c.id) AS n_questions ' +
-      'FROM ' + DB_SCHEMA + '.question_categories c ORDER BY c.display_order, c.code');
-    return res.rows.map(mapCategory);
-  },
-
-  async saveCategory(p) {
-    requireSuperadmin();
-    const name = String(p.name || '').trim();
-    const description = String(p.description || '').trim().slice(0, 500);
-    const display_order = Number.isFinite(Number(p.display_order)) ? Number(p.display_order) : 0;
-    const is_active = p.is_active === undefined ? true : !!p.is_active;
-    if (name.length < 3) throw new Error('Nama kategori minimal 3 karakter.');
-
-    if (p.id) {
-      const res = await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.question_categories ' +
-        'SET name = $2, description = $3, display_order = $4, is_active = $5, updated_at = NOW() ' +
-        'WHERE id = $1 RETURNING *', [p.id, name, description, display_order, is_active]);
-      if (!res.rows.length) throw new Error('Kategori tidak ditemukan.');
-      // Selaraskan label kategori lama (kolom `category`) pada pertanyaannya
-      const old = mapCategory(res.rows[0]);
-      await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.questions SET category = $2 WHERE category_id = $1',
-        [p.id, old.name]);
-      auditLog('category_update', 'question_categories', p.id, { name });
-      return mapCategory(res.rows[0]);
-    }
-
-    // Kode otomatis KAT-01, KAT-02, ... (lanjut dari nomor terbesar)
-    const mx = await NeonDB.query(
-      "SELECT COALESCE(max(NULLIF(regexp_replace(code, '\\D', '', 'g'), '')::bigint), 0)::int AS n " +
-      'FROM ' + DB_SCHEMA + '.question_categories WHERE code ~ \'^KAT-[0-9]+$\'');
-    const nextNo = (mx.rows[0].n || 0) + 1;
-    const code = 'KAT-' + String(nextNo).padStart(2, '0');
-    try {
-      const res = await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.question_categories ' +
-        '(id, code, name, description, display_order, is_active) ' +
-        'VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
-        [uid(), code, name, description, display_order, is_active]);
-      auditLog('category_create', 'question_categories', res.rows[0].id, { code, name });
-      return mapCategory(res.rows[0]);
-    } catch (err) {
-      if (err && err.code === '23505') {
-        throw new Error('Kode/nama kategori sudah digunakan: ' + code + ' / ' + name);
-      }
-      throw err;
-    }
-  },
-
-  async deleteCategory(id) {
-    requireSuperadmin();
-    const n = (await NeonDB.query(
-      'SELECT count(*)::int AS n FROM ' + DB_SCHEMA + '.questions WHERE category_id = $1',
-      [id])).rows[0].n;
-    if (n > 0) {
-      throw new Error('Kategori masih memiliki ' + n + ' pertanyaan. Pindahkan atau hapus pertanyaannya terlebih dahulu.');
-    }
-    const res = await NeonDB.query(
-      'DELETE FROM ' + DB_SCHEMA + '.question_categories WHERE id = $1 RETURNING id, name', [id]);
-    if (!res.rows.length) throw new Error('Kategori tidak ditemukan.');
-    auditLog('category_delete', 'question_categories', id, { name: res.rows[0].name });
-    return true;
-  },
-
-  async setCategoryStatus(id, is_active) {
-    requireSuperadmin();
-    const res = await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.question_categories SET is_active = $2, updated_at = NOW() ' +
-      'WHERE id = $1 RETURNING *', [id, !!is_active]);
-    if (!res.rows.length) throw new Error('Kategori tidak ditemukan.');
-    const row = mapCategory(res.rows[0]);
-    auditLog('category_status', 'question_categories', id,
-      { name: row.name, is_active: row.is_active });
-    return row;
-  },
-
-  /* ====================== PERTANYAAN WAWANCARA (master) ====================== */
-
-  /* Kode pertanyaan otomatis Q-0001, Q-0002, ... */
-  async _nextQuestionCode() {
-    const mx = await NeonDB.query(
-      "SELECT COALESCE(max(NULLIF(regexp_replace(code, '\\D', '', 'g'), '')::bigint), 0)::int AS n " +
-      'FROM ' + DB_SCHEMA + '.questions WHERE code ~ \'^Q-[0-9]+$\'');
-    return 'Q-' + String((mx.rows[0].n || 0) + 1).padStart(4, '0');
-  },
-
-  /* Tambah / ubah pertanyaan master. patch: { id?, category_id, text, code?,
-     description?, weight?, min_score?, max_score?, display_order?,
-     target_professions?, is_active? }. Kolom lama `category` (nama kategori)
-     ikut diselaraskan agar seluruh fitur lama tetap tampil benar. */
-  async saveQuestionWawancara(patch) {
-    requireSuperadmin();
-    const text = String(patch.text || '').trim();
-    if (text.length < 5) throw new Error('Isi pertanyaan minimal 5 karakter.');
-    const cat = (await NeonDB.query(
-      'SELECT id, name FROM ' + DB_SCHEMA + '.question_categories WHERE id = $1',
-      [patch.category_id]));
-    if (!cat.rows.length) throw new Error('Kategori pertanyaan tidak ditemukan.');
-    const description = String(patch.description || '').trim().slice(0, 500);
-    const weight = Math.max(0, Number(patch.weight ?? 1) || 0);
-    const min_score = Number.isFinite(Number(patch.min_score)) ? Number(patch.min_score) : 0;
-    const max_score = Number.isFinite(Number(patch.max_score)) ? Number(patch.max_score) : 100;
-    if (max_score < min_score) throw new Error('Skor maksimal tidak boleh lebih kecil dari skor minimal.');
-    const target = (patch.target_professions || []).map(v => String(v).trim()).filter(Boolean);
-    const is_active = patch.is_active === undefined ? true : !!patch.is_active;
-
-    if (patch.id) {
-      let display_order = patch.display_order;
-      if (!Number.isFinite(Number(display_order))) {
-        const cur = await NeonDB.query(
-          'SELECT display_order FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [patch.id]);
-        display_order = cur.rows.length ? Number(cur.rows[0].display_order) : 0;
-      }
-      const res = await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.questions SET text = $2, category = $3, category_id = $4, ' +
-        'description = $5, weight = $6, min_score = $7, max_score = $8, display_order = $9, ' +
-        'target_professions = $10::text[], is_active = $11, updated_at = NOW() ' +
-        'WHERE id = $1 RETURNING *',
-        [patch.id, text, cat.rows[0].name, patch.category_id, description, weight,
-         min_score, max_score, Number(display_order), pgTextArray(target), is_active]);
-      if (!res.rows.length) throw new Error('Pertanyaan tidak ditemukan.');
-      auditLog('question_save', 'questions', patch.id, { text: text.slice(0, 120) });
-      return mapQuestion(res.rows[0]);
-    }
-
-    const code = (patch.code && String(patch.code).trim()) || await this._nextQuestionCode();
-    const mx = await NeonDB.query(
-      'SELECT COALESCE(max(display_order),0)::int AS m FROM ' + DB_SCHEMA + '.questions WHERE category_id = $1',
-      [patch.category_id]);
-    const display_order = Number.isFinite(Number(patch.display_order))
-      ? Number(patch.display_order) : (Number(mx.rows[0].m) + 1);
-    try {
-      const res = await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.questions ' +
-        '(id, code, text, category, category_id, description, weight, min_score, max_score, ' +
-        'display_order, target_professions, is_active) ' +
-        'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::text[],$12) RETURNING *',
-        [uid(), code, text, cat.rows[0].name, patch.category_id, description, weight,
-         min_score, max_score, display_order, pgTextArray(target), is_active]);
-      auditLog('question_create', 'questions', res.rows[0].id,
-        { code, kategori: cat.rows[0].name, text: text.slice(0, 120) });
-      return mapQuestion(res.rows[0]);
-    } catch (err) {
-      if (err && err.code === '23505' && String(err.message || '').includes('tiq_code_unique')) {
-        throw new Error('Kode pertanyaan "' + code + '" sudah dipakai pertanyaan lain.');
-      }
-      throw err;
-    }
-  },
-
-  /* Pindahkan pertanyaan ke kategori lain (urutan ditempatkan di akhir). */
-  async moveQuestionToCategory(id, category_id) {
-    requireSuperadmin();
-    const cat = (await NeonDB.query(
-      'SELECT id, name FROM ' + DB_SCHEMA + '.question_categories WHERE id = $1', [category_id]));
-    if (!cat.rows.length) throw new Error('Kategori tujuan tidak ditemukan.');
-    const mx = await NeonDB.query(
-      'SELECT COALESCE(max(display_order),0)::int AS m FROM ' + DB_SCHEMA + '.questions WHERE category_id = $1',
-      [category_id]);
-    const res = await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.questions SET category = $2, category_id = $3, ' +
-      'display_order = $4, updated_at = NOW() WHERE id = $1 RETURNING *',
-      [id, cat.rows[0].name, category_id, Number(mx.rows[0].m) + 1]);
-    if (!res.rows.length) throw new Error('Pertanyaan tidak ditemukan.');
-    auditLog('question_move', 'questions', id, { ke_kategori: cat.rows[0].name });
-    return mapQuestion(res.rows[0]);
-  },
-
-  /* Atur urutan pertanyaan dalam kategorinya (naik/turun satu posisi). */
-  async reorderQuestion(id, direction) {
-    requireSuperadmin();
-    const cur = (await NeonDB.query(
-      'SELECT id, category_id, display_order FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [id]));
-    if (!cur.rows.length) throw new Error('Pertanyaan tidak ditemukan.');
-    const c = cur.rows[0];
-    const dir = direction === 'up' ? -1 : 1;
-    const nb = (await NeonDB.query(
-      'SELECT id, display_order FROM ' + DB_SCHEMA + '.questions ' +
-      'WHERE category_id = $1 AND display_order ' + (dir < 0 ? '<' : '>') + ' $2 ' +
-      'ORDER BY display_order ' + (dir < 0 ? 'DESC' : 'ASC') + ' LIMIT 1',
-      [c.category_id, c.display_order]));
-    if (!nb.rows.length) return mapQuestion((await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.questions WHERE id = $1', [id])).rows[0]);
-    const n = nb.rows[0];
-    await NeonDB.query('UPDATE ' + DB_SCHEMA + '.questions SET display_order = $2, updated_at = NOW() WHERE id = $1',
-      [n.id, c.display_order]);
-    await NeonDB.query('UPDATE ' + DB_SCHEMA + '.questions SET display_order = $2, updated_at = NOW() WHERE id = $1',
-      [c.id, n.display_order]);
-    auditLog('question_reorder', 'questions', id, { arah: direction });
-    return true;
-  },
-
-  /* Tambah beberapa pertanyaan sekaligus dalam satu kategori. */
-  async addQuestionsBulk(category_id, texts) {
-    requireSuperadmin();
-    const cat = (await NeonDB.query(
-      'SELECT id, name FROM ' + DB_SCHEMA + '.question_categories WHERE id = $1', [category_id]));
-    if (!cat.rows.length) throw new Error('Kategori tidak ditemukan.');
-    const list = (texts || []).map(t => String(t || '').trim()).filter(t => t.length >= 5);
-    if (!list.length) throw new Error('Isi minimal satu pertanyaan (minimal 5 karakter).');
-    const mx = await NeonDB.query(
-      'SELECT COALESCE(max(display_order),0)::int AS m FROM ' + DB_SCHEMA + '.questions WHERE category_id = $1',
-      [category_id]);
-    let order = Number(mx.rows[0].m);
-    const created = [];
-    for (const t of list) {
-      order += 1;
-      const code = await this._nextQuestionCode();
-      const res = await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.questions ' +
-        '(id, code, text, category, category_id, description, weight, min_score, max_score, ' +
-        'display_order, target_professions, is_active) ' +
-        "VALUES ($1,$2,$3,$4,$5,'',1,0,100,$6,'{}',TRUE) RETURNING *",
-        [uid(), code, t, cat.rows[0].name, category_id, order]);
-      created.push(mapQuestion(res.rows[0]));
-    }
-    auditLog('question_bulk', 'questions', category_id,
-      { kategori: cat.rows[0].name, jumlah: created.length });
-    return created;
-  },
-
-  /* ====================== PANEL PEWAWANCARA (Superadmin) ======================
-     Penugasan maksimal 3 pewawancara per pelamar (dijaga pula oleh trigger
-     database trg_panel_max3). Pewawancara hanya menilai pelamar yang menjadi
-     anggota panelnya — penugasan unit tetap menjadi syarat tambahan. */
-
-  /* Rekapitulasi seluruh pelamar + panel + status penilaian per pewawancara.
-     Dipakai menu Panel Wawancara, Rekapitulasi, dan dashboard Superadmin. */
-  async listRekap() {
-    requireSuperadmin();
-    const base = await NeonDB.query(
-      'SELECT us.id AS applicant_id, us.name AS applicant_name, us.username AS applicant_username, ' +
-      'us.photo AS applicant_photo, aua.unit_id, un.name AS unit_name, ' +
-      "ap.profesi, ap.nama_formasi, ap.kode_formasi " +
-      'FROM ' + DB_SCHEMA + '.users us ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
-      "WHERE us.role = 'peserta' ORDER BY us.name");
-    const panel = await NeonDB.query(
-      'SELECT ip.id, ip.applicant_id, ip.examiner_id, ' +
-      'us2.name AS examiner_name, us2.username AS examiner_username, us2.photo AS examiner_photo, ' +
-      's.id AS session_id, s.status AS session_status, s.total_score AS session_total, ' +
-      's.finalized_at, ip.updated_at ' +
-      'FROM ' + DB_SCHEMA + '.interviewer_panel ip ' +
-      'JOIN ' + DB_SCHEMA + '.users us2 ON us2.id = ip.examiner_id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.interview_sessions s ' +
-      'ON s.applicant_id = ip.applicant_id AND s.examiner_id = ip.examiner_id ' +
-      'ORDER BY ip.applicant_id, ip.created_at');
-    const byApl = {};
-    panel.rows.forEach(r => { (byApl[r.applicant_id] = byApl[r.applicant_id] || []).push(r); });
-    return base.rows.map(r => {
-      const members = byApl[r.applicant_id] || [];
-      const finals = members.filter(m => m.session_status === 'final' && m.session_total != null);
-      // Total & rata-rata hanya ditetapkan setelah SELURUH anggota panel final —
-      // pewawancara yang belum menilai tidak dianggap nol.
-      const complete = members.length > 0 && finals.length === members.length;
-      const total = complete
-        ? Math.round(finals.reduce((a, b) => a + Number(b.session_total), 0) * 100) / 100
-        : null;
-      const average = complete && members.length > 0
-        ? Math.round((total / members.length) * 100) / 100 : null;
-      return mapRekapRow({
-        ...r,
-        panel: members,
-        n_panel: members.length,
-        n_final: finals.length,
-        total: total,
-        average: average,
-        complete: complete,
-      });
-    });
-  },
-
-  /* Simpan panel pewawancara untuk satu pelamar (ganti seluruh anggota).
-     Anggota yang dihapus: sesi final tidak boleh dihapus — buka kembali
-     terlebih dahulu; sesi draft dihapus bersama skornya (konfirmasi UI). */
-  async savePanel(applicant_id, examiner_ids) {
-    const me = requireSuperadmin();
-    const ap = (await NeonDB.query(
-      "SELECT id, role FROM " + DB_SCHEMA + ".users WHERE id = $1 AND role = 'peserta'",
-      [applicant_id]));
-    if (!ap.rows.length) throw new Error('Pelamar tidak ditemukan / bukan akun peserta.');
-    const ids = [...new Set((examiner_ids || []).filter(Boolean))];
-    if (ids.length > 3) throw new Error('Maksimal 3 pewawancara per pelamar.');
-    for (const ex of ids) {
-      const r = (await NeonDB.query('SELECT role FROM ' + DB_SCHEMA + '.users WHERE id = $1', [ex]));
-      if (!r.rows.length || r.rows[0].role !== 'pewawancara') {
-        throw new Error('Salah satu akun pewawancara tidak valid.');
-      }
-    }
-    const existing = (await NeonDB.query(
-      'SELECT examiner_id FROM ' + DB_SCHEMA + '.interviewer_panel WHERE applicant_id = $1',
-      [applicant_id])).rows.map(r => r.examiner_id);
-    const added = ids.filter(x => !existing.includes(x));
-    const removed = existing.filter(x => !ids.includes(x));
-
-    for (const ex of removed) {
-      const s = (await NeonDB.query(
-        'SELECT status FROM ' + DB_SCHEMA + '.interview_sessions ' +
-        'WHERE applicant_id = $1 AND examiner_id = $2', [applicant_id, ex]));
-      if (s.rows.length && s.rows[0].status === 'final') {
-        const nm = (await NeonDB.query('SELECT name FROM ' + DB_SCHEMA + '.users WHERE id = $1', [ex]));
-        throw new Error('Penilaian ' + (nm.rows[0] ? nm.rows[0].name : ex) +
-          ' sudah FINAL — buka kembali lewat menu Rekapitulasi sebelum menghapus dari panel.');
-      }
-    }
-    // Hapus anggota yang dicabut beserta sesi draft & skornya (final sudah
-    // ditolak di atas); hapus skor dulu, lalu sesi (jaga kebersihan relasi).
-    if (removed.length) {
-      await NeonDB.query(
-        'DELETE FROM ' + DB_SCHEMA + '.interview_scores WHERE applicant_id = $1 ' +
-        'AND examiner_id = ANY($2::text[])', [applicant_id, removed]);
-      await NeonDB.query(
-        'DELETE FROM ' + DB_SCHEMA + '.interview_sessions WHERE applicant_id = $1 ' +
-        'AND examiner_id = ANY($2::text[])', [applicant_id, removed]);
-      await NeonDB.query(
-        'DELETE FROM ' + DB_SCHEMA + '.interviewer_panel WHERE applicant_id = $1 ' +
-        'AND examiner_id = ANY($2::text[])', [applicant_id, removed]);
-    }
-    // Tambah anggota baru (trigger max-3 menjaga batas di level database)
-    if (added.length) {
-      const params = [];
-      const tuples = added.map(x => {
-        params.push(uid(), applicant_id, x, me.id);
-        const b = params.length;
-        return '($' + (b - 3) + ',$' + (b - 2) + ',$' + (b - 1) + ',$' + b + ')';
-      });
-      await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.interviewer_panel ' +
-        '(id, applicant_id, examiner_id, assigned_by) VALUES ' + tuples.join(', '),
-        params);
-    }
-    auditLog('panel_save', 'interviewer_panel', applicant_id,
-      { added: added, removed: removed, anggota: ids });
-    return { added: added.length, removed: removed.length, anggota: ids };
-  },
-
-  /* ====================== PENILAIAN INDEPENDEN (Pewawancara) ======================
-     Setiap pewawancara hanya dapat membaca/mengubah penilaian miliknya.
-     Pembatasan diterapkan DI DALAM SQL: examiner_id selalu = sesi aktif,
-     wajib anggota panel, dan wajib penugasan unit aktif. */
-
-  /* Daftar pelamar yang ditugaskan kepada pewawancara ini + status sesinya
-     sendiri (tanpa data pewawancara lain). */
-  async listMyPenilaian() {
-    const u = requirePewawancara();
-    const res = await NeonDB.query(
-      'SELECT us.id, us.name, us.username, us.photo, aua.unit_id, un.name AS unit_name, ' +
-      'ap.profesi, ap.nama_formasi, ap.kode_formasi, ip.created_at AS panel_since, ' +
-      's.id AS session_id, s.status AS my_status, s.total_score AS my_total, ' +
-      's.updated_at AS my_updated, s.finalized_at AS my_finalized_at ' +
-      'FROM ' + DB_SCHEMA + '.interviewer_panel ip ' +
-      'JOIN ' + DB_SCHEMA + '.users us ON us.id = ip.applicant_id ' +
-      'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
-      'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.interview_sessions s ' +
-      'ON s.applicant_id = ip.applicant_id AND s.examiner_id = $1 ' +
-      "WHERE ip.examiner_id = $1 AND us.role = 'peserta' " +
-      'AND aua.unit_id IN (SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
-      "WHERE examiner_id = $1 AND status = 'aktif') " +
-      'ORDER BY un.name, us.name', [u.id]);
-    const rows = res.rows.map(r => ({
-      id: r.id, name: r.name, username: r.username, photo: r.photo || null,
-      unit_id: r.unit_id, unit_name: r.unit_name || null,
-      profesi: r.profesi || '', nama_formasi: r.nama_formasi || '', kode_formasi: r.kode_formasi || '',
-      panel_since: r.panel_since || null,
-      session_id: r.session_id || null,
-      my_status: r.my_status || 'belum_mulai',   // belum_mulai | draft | final
-      my_total: (r.my_total == null || r.my_total === '') ? null : Number(r.my_total),
-      my_updated: r.my_updated || null, my_finalized_at: r.my_finalized_at || null,
-    }));
-    auditLog('examiner_view_penilaian', 'interviewer_panel', null, { jumlah: rows.length });
-    return rows;
-  },
-
-  /* Validasi kunci akses pewawancara atas satu pelamar untuk PENILAIAN:
-     wajib anggota panel + wajib penugasan unit aktif. */
-  async _assertCanScore(applicantId) {
-    const u = requirePewawancara();
-    const ok = (await NeonDB.query(
-      'SELECT 1 FROM ' + DB_SCHEMA + '.interviewer_panel ip ' +
-      'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = ip.applicant_id ' +
-      'WHERE ip.applicant_id = $1 AND ip.examiner_id = $2 ' +
-      'AND aua.unit_id IN (SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
-      "WHERE examiner_id = $2 AND status = 'aktif') LIMIT 1",
-      [applicantId, u.id]));
-    if (!ok.rows.length) {
-      throw new Error('Akses ditolak: Anda bukan pewawancara pelamar ini / penugasan unit tidak aktif.');
-    }
-    return u;
-  },
-
-  /* Konteks form penilaian milik pewawancara aktif untuk satu pelamar:
-     pertanyaan aktif per kategori sesuai profesi pelamar + sesi + skor sendiri.
-     Tidak menyertakan data penilaian pewawancara lain. */
-  async getScoringData(applicant_id) {
-    const u = await this._assertCanScore(applicant_id);
-    const ap = (await NeonDB.query(
-      'SELECT us.id, us.name, us.username, us.photo, aua.unit_id, un.name AS unit_name, ' +
-      'ap.profesi, ap.nama_formasi, ap.kode_formasi, ap.gelar ' +
-      'FROM ' + DB_SCHEMA + '.users us ' +
-      'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
-      'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
-      'WHERE us.id = $1 LIMIT 1', [applicant_id]));
-    if (!ap.rows.length) throw new Error('Pelamar tidak ditemukan.');
-    const a = ap.rows[0];
-    const profesi = String(a.profesi || '').trim().toLowerCase();
-
-    const qs = (await NeonDB.query(
-      'SELECT q.*, c.name AS category_name, c.display_order AS cat_order, c.is_active AS cat_active ' +
-      'FROM ' + DB_SCHEMA + '.questions q ' +
-      'JOIN ' + DB_SCHEMA + '.question_categories c ON c.id = q.category_id ' +
-      'WHERE q.is_active AND c.is_active ' +
-      'ORDER BY c.display_order, q.display_order, q.code, q.id'));
-    // Pertanyaan khusus profesi hanya untuk profesi yang sesuai; '{}' = semua.
-    const questions = qs.rows
-      .map(mapQuestion)
-      .filter(q => !q.target_professions.length ||
-        q.target_professions.some(t => String(t).trim().toLowerCase() === profesi));
-
-    const sess = (await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.interview_sessions WHERE applicant_id = $1 AND examiner_id = $2',
-      [applicant_id, u.id]));
-    const sc = (await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.interview_scores WHERE applicant_id = $1 AND examiner_id = $2 ' +
-      'ORDER BY updated_at', [applicant_id, u.id]));
-    return {
-      applicant: {
-        id: a.id, name: a.name, username: a.username, photo: a.photo || null,
-        gelar: a.gelar || '', unit_id: a.unit_id, unit_name: a.unit_name || null,
-        profesi: a.profesi || '', nama_formasi: a.nama_formasi || '', kode_formasi: a.kode_formasi || '',
-      },
-      questions: questions,
-      session: sess.rows[0] ? mapSession(sess.rows[0]) : null,
-      scores: sc.rows.map(mapScore),
-    };
-  },
-
-  /* Simpan sementara (draft): upsert sesi + skor milik pewawancara aktif.
-     UNIQUE(applicant_id, examiner_id, question_id) menjamin refresh/login
-     ulang tidak menghasilkan duplikasi. Sesi final tidak boleh diubah. */
-  async saveScoreDraft(applicant_id, entries, notes, recommendation) {
-    const u = await this._assertCanScore(applicant_id);
-    const cur = (await NeonDB.query(
-      'SELECT status FROM ' + DB_SCHEMA + '.interview_sessions WHERE applicant_id = $1 AND examiner_id = $2',
-      [applicant_id, u.id]));
-    if (cur.rows.length && cur.rows[0].status === 'final') {
-      throw new Error('Penilaian sudah difinalisasi dan terkunci. Minta Superadmin membuka kembali bila perlu koreksi.');
-    }
-    const rec = (recommendation === 'lulus' || recommendation === 'tidak_lulus') ? recommendation : null;
-    const cleanNotes = String(notes || '').trim().slice(0, 2000);
-
-    // Validasi nilai terhadap pertanyaan yang AKTIF pada konteks pelamar ini
-    // (pertanyaan nonaktif tidak menerima nilai baru — di server, bukan UI).
-    const ctx = await this.getScoringData(applicant_id);
-    const qMap = {};
-    ctx.questions.forEach(q => { qMap[q.id] = q; });
-    const list = (entries || []).filter(e => e && qMap[e.question_id]);
-    for (const e of list) {
-      const q = qMap[e.question_id];
-      const n = Number(e.score);
-      if (!Number.isFinite(n) || n < q.min_score || n > q.max_score) {
-        throw new Error('Nilai untuk "' + q.text.slice(0, 60) + '..." harus ' +
-          q.min_score + '–' + q.max_score + '.');
-      }
-    }
-
-    // Upsert sesi (tetap draft)
-    const sessUp = await NeonDB.query(
-      'INSERT INTO ' + DB_SCHEMA + '.interview_sessions ' +
-      '(id, applicant_id, examiner_id, status, notes, recommendation) ' +
-      "VALUES ($1,$2,$3,'draft',$4,$5) " +
-      'ON CONFLICT (applicant_id, examiner_id) DO UPDATE SET ' +
-      'notes = EXCLUDED.notes, recommendation = EXCLUDED.recommendation, updated_at = NOW() ' +
-      'RETURNING id',
-      [uid(), applicant_id, u.id, cleanNotes, rec]);
-    const sessionId = sessUp.rows[0].id;
-
-    // Upsert skor (multi-baris, ON CONFLICT per pertanyaan)
-    if (list.length) {
-      const params = [];
-      const tuples = list.map(e => {
-        params.push(uid(), sessionId, applicant_id, u.id, e.question_id, Number(e.score),
-          String(e.note || '').trim().slice(0, 500));
-        const b = params.length;
-        return '($' + (b - 6) + ',$' + (b - 5) + ',$' + (b - 4) + ',$' + (b - 3) +
-          ',$' + (b - 2) + ',$' + (b - 1) + ',$' + b + ')';
-      });
-      await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.interview_scores ' +
-        '(id, session_id, applicant_id, examiner_id, question_id, score, note) VALUES ' + tuples.join(', ') +
-        ' ON CONFLICT (applicant_id, examiner_id, question_id) DO UPDATE SET ' +
-        'session_id = EXCLUDED.session_id, score = EXCLUDED.score, note = EXCLUDED.note, updated_at = NOW()',
-        params);
-    }
-    auditLog('score_draft', 'interview_sessions', applicant_id,
-      { examiner_id: u.id, jumlah_nilai: list.length });
-
-    const after = await this.getScoringData(applicant_id);
-    return { session: after.session, scores: after.scores };
-  },
-
-  /* Finalisasi: kunci penilaian pewawancara untuk pelamar ini. Minimal satu
-     pertanyaan wajib bernilai; total dihitung dari (nilai × bobot) pertanyaan
-     yang dinilai / jumlah bobotnya — sehingga pewawancara dapat memakai set
-     soal terpandu (inti) maupun set lengkap. Semua yang pernah dinilai tetap
-     terekam; UI mendorong kelengkapan sebelum finalisasi. */
-  async finalizeSession(applicant_id, notes, recommendation) {
-    const u = await this._assertCanScore(applicant_id);
-    const ctx = await this.getScoringData(applicant_id);
-    if (ctx.session && ctx.session.status === 'final') {
-      throw new Error('Penilaian sudah difinalisasi.');
-    }
-    if (!ctx.questions.length) {
-      throw new Error('Belum ada pertanyaan aktif untuk pelamar ini. Hubungi Superadmin.');
-    }
-    const scoreMap = {};
-    ctx.scores.forEach(s => { scoreMap[s.question_id] = s.score; });
-    const scored = ctx.questions.filter(q => scoreMap[q.id] !== undefined && scoreMap[q.id] !== null);
-    if (!scored.length) {
-      throw new Error('Belum ada satu pun pertanyaan yang diberi nilai.');
-    }
-    const rec = (recommendation === 'lulus' || recommendation === 'tidak_lulus')
-      ? recommendation : null;
-    if (!rec) throw new Error('Pilih rekomendasi akhir (Lulus / Tidak Lulus) sebelum finalisasi.');
-
-    // Nilai akhir pewawancara = Σ(nilai × bobot pertanyaan bernilai) / Σ(bobotnya)
-    let wsum = 0, wsx = 0;
-    scored.forEach(q => {
-      const w = (q.weight > 0 ? Number(q.weight) : 0) || 1;
-      wsum += w;
-      wsx += Number(scoreMap[q.id]) * w;
-    });
-    const total = Math.round((wsx / wsum) * 100) / 100;
-
-    await NeonDB.query(
-      'INSERT INTO ' + DB_SCHEMA + '.interview_sessions ' +
-      "(id, applicant_id, examiner_id, status, notes, recommendation, total_score, weight_sum, finalized_at) " +
-      "VALUES ($1,$2,$3,'final',$4,$5,$6,$7,NOW()) " +
-      'ON CONFLICT (applicant_id, examiner_id) DO UPDATE SET ' +
-      'status = $8, notes = EXCLUDED.notes, recommendation = EXCLUDED.recommendation, ' +
-      'total_score = EXCLUDED.total_score, weight_sum = EXCLUDED.weight_sum, ' +
-      'finalized_at = NOW(), updated_at = NOW()',
-      [uid(), applicant_id, u.id, String(notes || '').trim().slice(0, 2000),
-       rec, total, wsum, 'final']);
-    auditLog('session_finalize', 'interview_sessions', applicant_id,
-      { examiner_id: u.id, total: total, rekomendasi: rec });
-
-    await this._syncLegacyResult(applicant_id);
-    const after = await this.getScoringData(applicant_id);
-    return { session: after.session, total: total };
-  },
-
-  /* Sinkronisasi hasil akhir ke tabel `results` yang sudah ada (alur lama:
-     halaman Hasil Wawancara peserta, Data Peserta, status pelaksanaan).
-     Baris hasil baru ditetapkan HANYA setelah seluruh anggota panel final.
-     Tidak ada penilaian lama yang dihapus — hasil lama yang ditimpa dicatat
-     di audit_log. */
-  async _syncLegacyResult(applicant_id) {
-    const panel = (await NeonDB.query(
-      'SELECT count(*)::int AS n FROM ' + DB_SCHEMA + '.interviewer_panel WHERE applicant_id = $1',
-      [applicant_id])).rows[0].n;
-    const finals = (await NeonDB.query(
-      'SELECT s.examiner_id, s.total_score, s.notes, s.recommendation, us.name AS examiner_name ' +
-      'FROM ' + DB_SCHEMA + '.interview_sessions s ' +
-      'JOIN ' + DB_SCHEMA + '.users us ON us.id = s.examiner_id ' +
-      "WHERE s.applicant_id = $1 AND s.status = 'final' ORDER BY s.finalized_at",
-      [applicant_id])).rows;
-    const prev = (await NeonDB.query(
-      'SELECT id, total, status FROM ' + DB_SCHEMA + '.results WHERE participant_id = $1',
-      [applicant_id])).rows[0] || null;
-
-    if (panel === 3 && finals.length === 3) {
-      // Nilai per pertanyaan = rata-rata ketiga pewawancara (jangan nol-kan)
-      const avg = (await NeonDB.query(
-        'SELECT question_id, ROUND(avg(score)::numeric, 2)::float8 AS v ' +
-        'FROM ' + DB_SCHEMA + '.interview_scores WHERE applicant_id = $1 ' +
-        'AND examiner_id = ANY($2::text[]) GROUP BY question_id',
-        [applicant_id, finals.map(f => f.examiner_id)])).rows;
-      const scores = {};
-      avg.forEach(r => { scores[r.question_id] = Number(r.v); });
-      const total3 = finals.reduce((a, b) => a + Number(b.total_score), 0);
-      const meanTotal = Math.round((total3 / 3) * 100) / 100;
-      const notes = finals.map((f, i) =>
-        'Pewawancara ' + (i + 1) + ' (' + f.examiner_name + '): ' + (f.notes || '-')).join('\n');
-      const nLulus = finals.filter(f => f.recommendation === 'lulus').length;
-      const nTidak = finals.filter(f => f.recommendation === 'tidak_lulus').length;
-      const status = nLulus >= 2 ? 'lulus' : (nTidak >= 2 ? 'tidak_lulus' : 'menunggu');
-      await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.results ' +
-        '(id, participant_id, interviewer_id, scores, total, notes, status, created_at, updated_at) ' +
-        "VALUES ($1,$2,NULL,$3::jsonb,$4,$5,$6,NOW(),NOW()) " +
-        'ON CONFLICT (participant_id) DO UPDATE SET interviewer_id = NULL, ' +
-        'scores = EXCLUDED.scores, total = EXCLUDED.total, notes = EXCLUDED.notes, ' +
-        'status = EXCLUDED.status, updated_at = NOW()',
-        ['ir-' + applicant_id, applicant_id, JSON.stringify(scores), meanTotal,
-         notes.slice(0, 4000), status]);
-      auditLog('result_sync', 'results', (prev ? prev.id : 'ir-' + applicant_id),
-        { applicant_id: applicant_id, total_baru: meanTotal, status_baru: status,
-          total_sebelum: prev ? prev.total : null, status_sebelum: prev ? prev.status : null });
-      return status;
-    }
-    // Belum lengkap → tandai hasil lama (bila ada) kembali menunggu,
-    // tanpa menghapus nilainya.
-    if (prev && prev.id === 'ir-' + applicant_id) {
-      await NeonDB.query(
-        "UPDATE " + DB_SCHEMA + ".results SET status = 'menunggu', updated_at = NOW() " +
-        'WHERE id = $1', [prev.id]);
-      auditLog('result_sync', 'results', prev.id,
-        { applicant_id: applicant_id, catatan: 'penilaian dibuka kembali / belum lengkap' });
-    }
-    return null;
-  },
-
-  /* Buka kembali penilaian final (khusus Superadmin, wajib alasan).
-     Skor pewawancara dipertahankan sebagai draft agar dapat dikoreksi. */
-  async reopenSession(applicant_id, examiner_id, reason) {
-    const me = requireSuperadmin();
-    const r = String(reason || '').trim();
-    if (r.length < 5) throw new Error('Alasan pembukaan wajib diisi (minimal 5 karakter) untuk jejak audit.');
-    const res = await NeonDB.query(
-      "UPDATE " + DB_SCHEMA + ".interview_sessions SET status = 'draft', finalized_at = NULL, " +
-      'reopened_by = $3, reopened_at = NOW(), reopen_reason = $4, reopen_count = reopen_count + 1, ' +
-      'updated_at = NOW() WHERE applicant_id = $1 AND examiner_id = $2 AND status = $5 ' +
-      'RETURNING id, examiner_id',
-      [applicant_id, examiner_id, me.id, r.slice(0, 500), 'final']);
-    if (!res.rows.length) {
-      throw new Error('Sesi penilaian tidak ditemukan / belum difinalisasi.');
-    }
-    const nm = (await NeonDB.query('SELECT name FROM ' + DB_SCHEMA + '.users WHERE id = $1', [examiner_id]));
-    auditLog('session_reopen', 'interview_sessions', res.rows[0].id,
-      { applicant_id: applicant_id, examiner_id: examiner_id,
-        examiner_name: nm.rows[0] ? nm.rows[0].name : examiner_id, alasan: r.slice(0, 200) });
-    await this._syncLegacyResult(applicant_id);
-    return true;
-  },
-
-  /* Detail lengkap satu pelamar untuk modal Rekapitulasi & cetak PDF
-     (khusus Superadmin): nilai ketiga pewawancara per kategori. */
-  async getRekapDetail(applicant_id) {
-    requireSuperadmin();
-    const rekap = (await this.listRekap()).find(r => r.applicant_id === applicant_id);
-    if (!rekap) throw new Error('Pelamar tidak ditemukan.');
-    const sessions = (await NeonDB.query(
-      'SELECT s.*, us.name AS examiner_name, us.username AS examiner_username ' +
-      'FROM ' + DB_SCHEMA + '.interview_sessions s ' +
-      'JOIN ' + DB_SCHEMA + '.users us ON us.id = s.examiner_id ' +
-      'WHERE s.applicant_id = $1', [applicant_id])).rows.map(mapSession);
-    const scores = (await NeonDB.query(
-      'SELECT is2.* FROM ' + DB_SCHEMA + '.interview_scores is2 WHERE is2.applicant_id = $1',
-      [applicant_id])).rows.map(mapScore);
-    const cats = await this.listCategories();
-    const qs = (await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.questions WHERE is_active ORDER BY display_order, id')).rows
-      .map(mapQuestion);
-    return { rekap: rekap, sessions: sessions, scores: scores, categories: cats, questions: qs };
-  },
-
-  /* Statistik dashboard Superadmin (penilaian multi-pewawancara). */
-  async listInterviewStats() {
-    requireSuperadmin();
-    const r = (await NeonDB.query(
-      'SELECT ' +
-      '(SELECT count(DISTINCT ip.applicant_id)::int FROM ' + DB_SCHEMA + '.interviewer_panel ip ' +
-      "JOIN " + DB_SCHEMA + ".users u ON u.id = ip.applicant_id WHERE u.role = 'peserta') AS n_dijadwalkan, " +
-      '(SELECT count(DISTINCT s.applicant_id)::int FROM ' + DB_SCHEMA + '.interviewer_panel ip ' +
-      'JOIN ' + DB_SCHEMA + '.interview_sessions s ON s.applicant_id = ip.applicant_id ' +
-      "AND s.examiner_id = ip.examiner_id WHERE s.status = 'final') AS n_final_sessions, " +
-      '(SELECT count(*)::int FROM ' + DB_SCHEMA + '.users WHERE role = $1) AS n_pewawancara, ' +
-      '(SELECT count(DISTINCT examiner_id)::int FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
-      "WHERE status = 'aktif') AS n_pewawancara_aktif",
-      ['pewawancara'])).rows[0];
-    const rekap = await this.listRekap();
-    const withPanel = rekap.filter(x => x.n_panel > 0);
-    return {
-      n_dijadwalkan: Number(r.n_dijadwalkan),
-      n_lengkap: withPanel.filter(x => x.complete).length,
-      n_belum_lengkap: withPanel.filter(x => !x.complete).length,
-      n_pewawancara_aktif: Number(r.n_pewawancara_aktif),
-      n_pewawancara: Number(r.n_pewawancara),
-      n_total_sessions: withPanel.reduce((a, b) => a + b.n_panel, 0),
-      n_final_sessions: Number(r.n_final_sessions),
-    };
   },
 
   /* ====================== UNIT FORMASI ====================== */
@@ -2483,14 +1691,15 @@ const API = {
       'aua.id AS assignment_row_id, aua.unit_id, aua.assigned_by, ' +
       'aua.created_at AS assigned_at, aua.updated_at AS assigned_updated, ' +
       'un.name AS unit_name, ' +
-      'a.id AS a_id, a.scheduled_at, COALESCE(jsonb_array_length(a.question_ids), 0) AS n_soal, ' +
-      'r.total AS result_total, r.status AS result_status, ' +
-      "CASE WHEN r.id IS NOT NULL THEN 'sudah' WHEN a.id IS NOT NULL THEN 'sedang' ELSE 'belum' END AS w_status " +
+      'a.id AS assignment_row_id, a.scheduled_at, ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'WHERE s.participant_id = us.id), 0) AS n_nilai_total, ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_assessments x ' +
+      "WHERE x.participant_id = us.id AND x.status = 'final'), 0) AS n_final " +
       'FROM ' + DB_SCHEMA + '.users us ' +
       'LEFT JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.results r ON r.participant_id = us.id ' +
       "WHERE us.role = 'peserta' ORDER BY us.name");
     return res.rows.map(mapApplicantAssignment);
   },
@@ -2564,14 +1773,16 @@ const API = {
     const res = await NeonDB.query(
       'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.address, us.education, ' +
       'us.biodata_completed, aua.unit_id, un.name AS unit_name, ' +
-      'a.id AS assignment_id, a.scheduled_at, COALESCE(jsonb_array_length(a.question_ids), 0) AS n_soal, ' +
-      'r.total AS result_total, r.status AS result_status, ' +
-      "CASE WHEN r.id IS NOT NULL THEN 'sudah' WHEN a.id IS NOT NULL THEN 'sedang' ELSE 'belum' END AS w_status " +
+      'a.id AS assignment_id, a.scheduled_at, ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0) AS n_dinilai, ' +
+      'asm.status AS status_penilaian, asm.finalized_at ' +
       'FROM ' + DB_SCHEMA + '.users us ' +
       'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
       'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.results r ON r.participant_id = us.id ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments asm ' +
+      'ON asm.participant_id = us.id AND asm.interviewer_id = $1 ' +
       "WHERE us.role = 'peserta' AND aua.unit_id IN " +
       '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
       "WHERE examiner_id = $1 AND status = 'aktif')" + filterSql +
@@ -2715,6 +1926,361 @@ const API = {
     return true;
   },
 
+  /* ================== IMPOR MASSAL PROFIL PELAMAR (CSV) ==================
+     Fitur Upload Massal CSV (khusus Superadmin). Validasi berjalan di dua
+     lapis: frontend (format berkas + aturan isian) dan lapisan API/SQL yang
+     selalu MEMBACA ULANG keadaan database (akun, profil, master unit) sebelum
+     memutuskan status per baris — sehingga keputusan duplikat dan master
+     selalu berbasis data terkini, bukan cache UI. Penulisan per baris
+     dilakukan dalam SATU statement SQL (data-modifying CTE) agar atomik:
+     gagal di tengah baris tidak meninggalkan akun tanpa profil. Foto TIDAK
+     disentuh proses impor (kebijakan perbarui pun mempertahankan photo). */
+
+  /* Normalisasi satu baris CSV (header template resmi) → field profil
+     TEST-INT + validasi format cerminan form manual. Mengembalikan
+     { data, err } — err = pesan kesalahan pertama atau null. */
+  _applicantNormalizeRow(row, opts) {
+    opts = opts || {};
+    const g = (k) => String(row[k] === undefined || row[k] === null ? '' : row[k]).trim();
+    const pick = (v, OPTS, label) => {
+      if (!v) return { v: '', err: '' };
+      const hit = OPTS.find(o => o.toLowerCase() === v.toLowerCase());
+      return hit ? { v: hit, err: '' } : { v: v, err: label + ' "' + v + '" tidak sesuai pilihan (' + OPTS.join(', ') + ').' };
+    };
+    const err = (m) => ({ data: null, err: m });
+
+    // Nama lengkap: wajib, minimal 3 karakter (sama dengan form manual).
+    const full_name = g('nama_lengkap');
+    if (!full_name) return err('Nama lengkap belum diisi.');
+    if (full_name.length < 3) return err('Nama minimal 3 karakter.');
+
+    // NIK: 16 digit bila diisi (sama dengan form manual).
+    const nik = g('nik');
+    if (nik && !/^\d{16}$/.test(nik)) return err('NIK tidak valid (harus tepat 16 digit angka).');
+
+    const email = g('email');
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return err('Email tidak valid.');
+
+    const hp = g('nomor_hp');
+    if (hp && (hp.match(/\d/g) || []).length < 8) return err('No. HP minimal 8 digit angka.');
+
+    const lahir = g('tanggal_lahir');
+    if (lahir) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(lahir)) return err('Format tanggal lahir salah (gunakan YYYY-MM-DD).');
+      const d = new Date(lahir + 'T00:00:00');
+      if (isNaN(d.getTime())) return err('Tanggal lahir bukan tanggal yang valid.');
+      if (d.getTime() > Date.now()) return err('Tanggal lahir tidak boleh di masa depan.');
+    }
+
+    const lulus = g('tahun_lulus');
+    if (lulus && !/^\d{4}$/.test(lulus)) return err('Tahun lulus harus 4 digit angka.');
+
+    let ipk = g('ipk');
+    if (ipk) {
+      ipk = ipk.replace(',', '.');
+      const n = Number(ipk);
+      if (Number.isNaN(n) || n < 0 || n > 4) return err('IPK harus angka 0-4 (mis. 3.75).');
+    }
+
+    const jk = pick(g('jenis_kelamin'), JENIS_KELAMIN_OPTS, 'Jenis kelamin');
+    if (jk.err) return err(jk.err);
+    const agm = pick(g('agama'), AGAMA_OPTS, 'Agama');
+    if (agm.err) return err(agm.err);
+    const kawin = pick(g('status_perkawinan'), STATUS_KAWIN_OPTS, 'Status perkawinan');
+    if (kawin.err) return err(kawin.err);
+    const edu = pick(g('pendidikan_terakhir'), PENDIDIKAN_OPTS, 'Pendidikan terakhir');
+    if (edu.err) return err(edu.err);
+    const jt = pick(g('jenis_tenaga'), JENIS_TENAGA_OPTS, 'Jenis tenaga');
+    if (jt.err) return err(jt.err);
+
+    // Unit penempatan: harus ada di master units (is_active) bila diisi.
+    const unitName = g('unit_penempatan');
+
+    // Gelar depan + gelar belakang digabung ke satu kolom gelar (database
+    // hanya memiliki satu kolom gelar, sama seperti form manual).
+    const gelarParts = [g('gelar_depan'), g('gelar_belakang')].filter(Boolean);
+    const gelar = gelarParts.join(', ').slice(0, 100);
+
+    const cap = (v, n) => v.slice(0, n);
+    return { data: {
+      full_name: cap(full_name, 150), gelar: gelar,
+      nik: cap(nik, 20), tempat_lahir: cap(g('tempat_lahir'), 100),
+      tanggal_lahir: lahir, jenis_kelamin: jk.v, agama: agm.v,
+      status_perkawinan: kawin.v, alamat: cap(g('alamat'), 500),
+      no_hp: cap(hp, 30), email: cap(email, 150),
+      pendidikan_terakhir: edu.v, institusi: cap(g('institusi_pendidikan'), 150),
+      program_studi: cap(g('program_studi'), 120), tahun_lulus: lulus,
+      ipk: ipk, jenis_tenaga: jt.v, profesi: cap(g('profesi'), 150),
+      nomor_str: cap(g('nomor_str'), 60), str_berlaku: cap(g('masa_berlaku_str'), 60),
+      pengalaman_kerja: cap(g('pengalaman_kerja'), 2000),
+      pelatihan_sertifikasi: cap(g('riwayat_pelatihan'), 2000),
+      kompetensi: cap(g('kompetensi_keahlian'), 2000),
+      no_registrasi: cap(g('nomor_registrasi'), 60),
+      kode_formasi: cap(g('kode_formasi'), 60), nama_formasi: cap(g('nama_formasi'), 150),
+      info_tambahan: cap(g('informasi_tambahan'), 2000),
+      unit_penempatan: unitName,
+    }, err: null };
+  },
+
+  /* Muat keadaan database untuk keputusan impor: profil existing (NIK /
+     no_registrasi), seluruh username (lowercase), dan master unit aktif. */
+  async _applicantImportState(niks, regs) {
+    const T = DB_SCHEMA + '.';
+    const profRes = await NeonDB.query(
+      'SELECT p.applicant_id, p.full_name, p.nik, p.no_registrasi ' +
+      'FROM ' + T + 'applicant_profiles p ' +
+      "WHERE (p.nik <> '' AND p.nik = ANY($1)) OR (p.no_registrasi <> '' AND p.no_registrasi = ANY($2)) " +
+      'LIMIT 5000', [niks.length ? niks : ['\u0000empty'], regs.length ? regs : ['\u0000empty']]);
+    const accRes = await NeonDB.query('SELECT lower(username) AS u FROM ' + T + 'users');
+    const unitRes = await NeonDB.query(
+      'SELECT id, name FROM ' + T + 'units WHERE is_active = TRUE ORDER BY name');
+    const byNik = {}, byReg = {};
+    profRes.rows.forEach(r => {
+      const nik = (r.nik || '').trim(), reg = (r.no_registrasi || '').trim();
+      if (nik && !byNik[nik]) byNik[nik] = r;
+      if (reg && !byReg[reg]) byReg[reg] = r;
+    });
+    return {
+      profilesByNik: byNik, profilesByReg: byReg,
+      usernames: new Set(accRes.rows.map(r => r.u)),
+      units: unitRes.rows,
+      unitsLower: new Map(unitRes.rows.map(r => [r.name.trim().toLowerCase(), r])),
+    };
+  },
+
+  /* Pratinjau impor: validasi + deteksi duplikat TANPA menulis apa pun.
+     Mengembalikan status per baris (VALID/INVALID/DUPLIKAT), rencana aksi
+     (insert/update/skip), ringkasan, dan daftar master unit saat ini. */
+  async applicantImportCheck(rows, policy) {
+    requireSuperadmin();
+    const pol = policy === 'update' ? 'update' : 'skip';
+    if (!Array.isArray(rows) || !rows.length) {
+      throw new Error('Tidak ada baris data untuk diperiksa.');
+    }
+    if (rows.length > 1000) throw new Error('Maksimal 1000 baris per impor.');
+
+    const norm = rows.map(r => this._applicantNormalizeRow(r.row || {}));
+    const niks = [...new Set(norm.filter(x => !x.err && x.data.nik).map(x => x.data.nik))];
+    const regs = [...new Set(norm.filter(x => !x.err && x.data.no_registrasi).map(x => x.data.no_registrasi))];
+    const st = await this._applicantImportState(niks, regs);
+
+    const seenNik = new Map(), seenReg = new Map();
+    const out = []; const c = { total: rows.length, insert: 0, update: 0, skip: 0, invalid: 0 };
+    for (let i = 0; i < rows.length; i++) {
+      const lineNo = (rows[i].line_no !== undefined) ? rows[i].line_no : (i + 2);
+      const d = norm[i].data, err0 = norm[i].err;
+      let status = 'VALID', reason = '', dup = false, existing = null, action = 'insert';
+
+      if (err0) {
+        status = 'INVALID'; reason = err0; action = 'invalid';
+        c.invalid++;
+      } else {
+        // Duplikat di dalam berkas: NIK / no_registrasi sama sudah dipakai baris lain.
+        let dupFile = false;
+        if (d.nik && seenNik.has(d.nik)) {
+          dup = true; dupFile = true;
+          reason = 'Duplikat di dalam berkas: NIK sama dengan baris ' + seenNik.get(d.nik) + '.';
+        } else if (d.no_registrasi && seenReg.has(d.no_registrasi)) {
+          dup = true; dupFile = true;
+          reason = 'Duplikat di dalam berkas: nomor registrasi sama dengan baris ' + seenReg.get(d.no_registrasi) + '.';
+        }
+        if (!dup) {
+          // Duplikat terhadap database: NIK identitas utama, lalu nomor registrasi.
+          existing = (d.nik && st.profilesByNik[d.nik]) || (d.no_registrasi && st.profilesByReg[d.no_registrasi]) || null;
+          if (existing) {
+            dup = true;
+            reason = 'Data sudah terdaftar: ' + (existing.full_name || existing.applicant_id) +
+              (d.nik && st.profilesByNik[d.nik] ? ' (NIK ' + d.nik + ')' : '') + '.';
+          }
+        }
+        if (dup) {
+          status = 'DUPLIKAT';
+          action = (existing && pol === 'update' && !dupFile) ? 'update' : 'skip';
+          if (action === 'update') c.update++; else c.skip++;
+        } else {
+          if (d.unit_penempatan && !st.unitsLower.has(d.unit_penempatan.toLowerCase())) {
+            status = 'INVALID'; action = 'invalid';
+            reason = 'Unit penempatan "' + d.unit_penempatan + '" tidak ditemukan pada master unit (unit aktif: ' +
+              st.units.map(x => x.name).join(', ') + ').';
+          }
+          if (status === 'VALID') { c.insert++; }
+          else c.invalid++;
+        }
+        if (d.nik && !seenNik.has(d.nik)) seenNik.set(d.nik, lineNo);
+        if (d.no_registrasi && !seenReg.has(d.no_registrasi)) seenReg.set(d.no_registrasi, lineNo);
+      }
+      out.push({ line_no: lineNo, status: status, action: action, reason: reason,
+        full_name: d ? d.full_name : '', nik: d ? d.nik : '',
+        no_registrasi: d ? d.no_registrasi : '',
+        existing_name: existing ? (existing.full_name || '') : '' });
+    }
+    return { rows: out, summary: c, policy: pol,
+      units: st.units.map(x => x.name) };
+  },
+
+  /* Impor massal: per baris SATU statement SQL (CTE atomik).
+     - Baris baru  → buat akun peserta (username otomatis + sandi sementara)
+       + profil + penempatan unit (bila diisi).
+     - Duplikat    → kebijakan 'skip' = dilewati; 'update' = biodata diperbarui
+       (photo dipertahankan) + penempatan unit diperbarui bila diisi.
+     - Duplikat di dalam berkas selalu dilewati.
+     Laporan lengkap + daftar akun baru dikembalikan untuk diunduh Superadmin;
+     satu catatan audit batch mencatat ringkasan. */
+  async applicantImport(rows, policy) {
+    const me = requireSuperadmin();
+    const pol = policy === 'update' ? 'update' : 'skip';
+    if (!Array.isArray(rows) || !rows.length) {
+      throw new Error('Tidak ada baris data untuk diimpor.');
+    }
+    if (rows.length > 1000) throw new Error('Maksimal 1000 baris per impor.');
+
+    const norm = rows.map(r => this._applicantNormalizeRow(r.row || {}));
+    const niks = [...new Set(norm.filter(x => !x.err && x.data.nik).map(x => x.data.nik))];
+    const regs = [...new Set(norm.filter(x => !x.err && x.data.no_registrasi).map(x => x.data.no_registrasi))];
+    const st = await this._applicantImportState(niks, regs);
+
+    const T = DB_SCHEMA + '.';
+    const seenNik = new Set(), seenReg = new Set(), usedUser = new Set(st.usernames);
+    const out = []; const c = { total: rows.length, inserted: 0, updated: 0, skipped: 0, failed: 0 };
+    const newAccounts = []; const unitUpdated = [];
+    const rnd = (n) => {
+      const CH = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+      const a = new Uint8Array(n); crypto.getRandomValues(a);
+      return Array.from(a).map(x => CH[x % CH.length]).join('');
+    };
+    const mkUsername = (d) => {
+      let base = (d.no_registrasi || '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      if (!base) base = d.full_name.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24);
+      if (!base) base = 'pelamar';
+      let u = base.slice(0, 40), i = 1;
+      while (usedUser.has(u)) { i++; u = base.slice(0, 36) + '-' + i; }
+      usedUser.add(u);
+      return u;
+    };
+    const unitIdFor = (d) => d.unit_penempatan
+      ? (st.unitsLower.get(d.unit_penempatan.toLowerCase()) || null)
+      : null;
+
+    for (let i = 0; i < rows.length; i++) {
+      const lineNo = (rows[i].line_no !== undefined) ? rows[i].line_no : (i + 2);
+      const d0 = norm[i].data, err0 = norm[i].err;
+      const push = (obj) => out.push(Object.assign({ line_no: lineNo }, obj));
+
+      try {
+        if (err0) throw new Error(err0);
+        const d = d0;
+        const dupFile = (d.nik && seenNik.has(d.nik)) || (d.no_registrasi && seenReg.has(d.no_registrasi));
+        const existing = (d.nik && st.profilesByNik[d.nik]) || (d.no_registrasi && st.profilesByReg[d.no_registrasi]) || null;
+
+        if (dupFile && !existing) {
+          c.skipped++;
+          push({ status: 'DILEWATI', reason: 'Duplikat di dalam berkas (identitas sama diproses pada baris lain).',
+            applicant_id: null, username: '', password: '' });
+        } else if (existing) {
+          if (dupFile || pol === 'skip') {
+            c.skipped++;
+            push({ status: 'DILEWATI', reason: 'Data sudah terdaftar: ' + (existing.full_name || '') + '.',
+              applicant_id: existing.applicant_id, username: '', password: '' });
+          } else {
+            // Kebijakan perbarui: biodata diperbarui, photo TIDAK disentuh,
+            // unit penempatan diperbarui bila diisi pada CSV.
+            const cols = ['full_name', 'gelar', 'nik', 'tempat_lahir', 'tanggal_lahir',
+              'jenis_kelamin', 'agama', 'status_perkawinan', 'alamat', 'no_hp', 'email',
+              'pendidikan_terakhir', 'institusi', 'program_studi', 'tahun_lulus', 'ipk',
+              'jenis_tenaga', 'profesi', 'nomor_str', 'str_berlaku', 'pengalaman_kerja',
+              'pelatihan_sertifikasi', 'kompetensi', 'no_registrasi', 'kode_formasi',
+              'nama_formasi', 'info_tambahan'];
+            const params = cols.map(k => d[k]);
+            const sets = cols.map((k, j) => k + ' = $' + (j + 1)).join(', ');
+            params.push(existing.applicant_id);
+            const unit = unitIdFor(d);
+            let sql;
+            if (unit) {
+              sql = 'WITH prof AS (UPDATE ' + T + 'applicant_profiles SET ' + sets +
+                ", updated_at = NOW() WHERE applicant_id = $" + params.length + ' RETURNING applicant_id) ' +
+                ', un AS (INSERT INTO ' + T + 'applicant_unit_assignments ' +
+                '(id, applicant_id, unit_id, assigned_by, created_at, updated_at) ' +
+                'VALUES ($' + (params.length + 1) + ', (SELECT applicant_id FROM prof), $' + (params.length + 2) +
+                ', $' + (params.length + 3) + ', NOW(), NOW()) ' +
+                'ON CONFLICT (applicant_id) DO UPDATE SET unit_id = EXCLUDED.unit_id, ' +
+                'assigned_by = EXCLUDED.assigned_by, updated_at = NOW()) ' +
+                'SELECT applicant_id FROM prof';
+              params.push(uid(), unit.id, me.id);
+            } else {
+              sql = 'UPDATE ' + T + 'applicant_profiles SET ' + sets +
+                ', updated_at = NOW() WHERE applicant_id = $' + params.length +
+                ' RETURNING applicant_id';
+            }
+            const res = await NeonDB.query(sql, params);
+            if (!res.rows.length) throw new Error('Profil tidak ditemukan saat pembaruan.');
+            c.updated++;
+            if (unit) unitUpdated.push(existing.applicant_id);
+            push({ status: 'DIPERBARUI', reason: '', applicant_id: res.rows[0].applicant_id,
+              username: '', password: '' });
+          }
+        } else {
+          // Baris baru: validasi master unit lalu buat akun + profil + unit
+          // dalam SATU statement (atomik per baris).
+          const unit = unitIdFor(d);
+          if (d.unit_penempatan && !unit) {
+            throw new Error('Unit penempatan "' + d.unit_penempatan + '" tidak ditemukan pada master unit.');
+          }
+          const username = mkUsername(d);
+          const password = rnd(8);
+          const COLS = ['full_name', 'gelar', 'nik', 'tempat_lahir', 'tanggal_lahir',
+            'jenis_kelamin', 'agama', 'status_perkawinan', 'alamat', 'no_hp', 'email',
+            'pendidikan_terakhir', 'institusi', 'program_studi', 'tahun_lulus', 'ipk',
+            'jenis_tenaga', 'profesi', 'nomor_str', 'str_berlaku', 'pengalaman_kerja',
+            'pelatihan_sertifikasi', 'kompetensi', 'no_registrasi', 'kode_formasi',
+            'nama_formasi', 'info_tambahan'];
+          const accParams = [uid(), username, password, d.full_name, d.email];
+          const pBase = accParams.length; // profil params mulai setelah akun
+          const profPh = COLS.map(k => '$' + (pBase + 1 + COLS.indexOf(k)));
+          const all = accParams.concat(COLS.map(k => d[k]), [me.id]);
+          const profIdPh = '$' + (all.length + 1);
+          all.push(uid());
+          let sql = 'WITH acc AS (INSERT INTO ' + T + 'users ' +
+            "(id, username, password, role, name, email, phone, address, education, photo, biodata_completed, created_at, updated_at) " +
+            "VALUES ($1,$2,$3,'peserta',$4,$5,'','','',NULL,FALSE,NOW(),NOW()) RETURNING id) " +
+            ', prof AS (INSERT INTO ' + T + 'applicant_profiles ' +
+            '(id, applicant_id, photo, ' + COLS.join(', ') + ', created_by, created_at, updated_at) ' +
+            'VALUES (' + profIdPh + ', (SELECT id FROM acc), NULL, ' + profPh.join(', ') +
+            ', $' + (pBase + COLS.length + 1) + ', NOW(), NOW()) RETURNING applicant_id)';
+          if (unit) {
+            sql += ', un AS (INSERT INTO ' + T + 'applicant_unit_assignments ' +
+              '(id, applicant_id, unit_id, assigned_by, created_at, updated_at) ' +
+              'VALUES ($' + (all.length + 1) + ', (SELECT applicant_id FROM prof), $' + (all.length + 2) +
+              ', $' + (all.length + 3) + ', NOW(), NOW()))';
+            all.push(uid(), unit.id, me.id);
+          }
+          sql += ' SELECT applicant_id FROM prof';
+          const res = await NeonDB.query(sql, all);
+          c.inserted++;
+          newAccounts.push({ username: username, password: password,
+            full_name: d.full_name, no_registrasi: d.no_registrasi });
+          push({ status: 'DITAMBAHKAN', reason: '', applicant_id: res.rows[0].applicant_id,
+            username: username, password: '' });
+        }
+      } catch (e) {
+        c.failed++;
+        push({ status: 'GAGAL', reason: (e && e.message) || 'Baris gagal diimpor.',
+          applicant_id: null, username: '', password: '' });
+      }
+      if (d0) {
+        if (d0.nik) seenNik.add(d0.nik);
+        if (d0.no_registrasi) seenReg.add(d0.no_registrasi);
+      }
+    }
+
+    auditLog('applicant_import', 'applicant_profiles', null, {
+      total: c.total, ditambahkan: c.inserted, diperbarui: c.updated,
+      dilewati: c.skipped, gagal: c.failed, kebijakan: pol,
+      akun_baru: newAccounts.map(a => a.username), unit_diperbarui: unitUpdated.length,
+    });
+    return { summary: c, rows: out, policy: pol, accounts: newAccounts,
+      imported_at: new Date().toISOString().slice(0, 19).replace('T', ' ') };
+  },
+
   /* Log aktivitas terbaru (Superadmin) */
   async listAuditLog(limit) {
     requireSuperadmin();
@@ -2818,30 +2384,33 @@ const NAV = {
   peserta: [
     { id: 'dashboard',  label: 'Dashboard',        icon: 'dashboard', title: 'Dashboard Peserta' },
     { id: 'biodata',    label: 'Biodata',          icon: 'user',      title: 'Biodata' },
-    { id: 'pertanyaan', label: 'Daftar Pertanyaan', icon: 'list',      title: 'Daftar Pertanyaan' },
+    { id: 'pertanyaan', label: 'Instrumen Wawancara', icon: 'list',   title: 'Instrumen Wawancara' },
     { id: 'hasil',      label: 'Hasil Wawancara',  icon: 'chart',     title: 'Hasil Tes Wawancara' },
   ],
   pewawancara: [
-    { id: 'dashboard', label: 'Dashboard',         icon: 'dashboard', title: 'Dashboard Pewawancara' },
-    { id: 'peserta',   label: 'Peserta Tes',       icon: 'users',     title: 'Peserta Tes' },
-    { id: 'profil',    label: 'Profil Pelamar',    icon: 'idcard',    title: 'Profil Pelamar' },
-    { id: 'master',    label: 'Daftar Pertanyaan', icon: 'list',      title: 'Daftar Pertanyaan (Master)' },
-    { id: 'penilaian', label: 'Penilaian Wawancara', icon: 'clipboard', title: 'Penilaian Wawancara' },
+    { id: 'dashboard', label: 'Dashboard',            icon: 'dashboard', title: 'Dashboard Pewawancara' },
+    { id: 'peserta',   label: 'Peserta Tes',          icon: 'users',     title: 'Peserta Tes' },
+    { id: 'penilaian', label: 'Penilaian Wawancara',  icon: 'clipboard', title: 'Penilaian Wawancara' },
+    { id: 'profil',    label: 'Profil Pelamar',       icon: 'idcard',    title: 'Profil Pelamar' },
+    { id: 'master',    label: 'Instrumen Wawancara',  icon: 'list',      title: 'Instrumen Wawancara' },
   ],
   superadmin: [
     { id: 'dashboard',    label: 'Dashboard',              icon: 'dashboard',  title: 'Dashboard Superadmin' },
     { id: 'users',        label: 'Kelola Pengguna',        icon: 'users',      title: 'Kelola Pengguna' },
-    { id: 'questions',    label: 'Kelola Pertanyaan',      icon: 'list',       title: 'Kelola Kategori & Pertanyaan' },
+    { id: 'penilaian',    label: 'Penilaian Wawancara',    icon: 'clipboard',  title: 'Penilaian Wawancara' },
+    { id: 'results',      label: 'Hasil Wawancara',        icon: 'chart',      title: 'Hasil & Rekapitulasi Wawancara' },
+    { id: 'questions',    label: 'Instrumen Wawancara',    icon: 'list',       title: 'Instrumen Wawancara' },
     { id: 'examiners',    label: 'Pengaturan Pewawancara', icon: 'unit',       title: 'Pengaturan Pewawancara & Unit Formasi' },
     { id: 'distribusi',   label: 'Distribusi Pelamar',     icon: 'distribusi', title: 'Distribusi Pelamar per Unit Formasi' },
-    { id: 'panel',        label: 'Panel Wawancara',        icon: 'idcard',     title: 'Panel Pewawancara per Pelamar' },
     { id: 'profil',       label: 'Profil Pelamar',         icon: 'idcard',     title: 'Profil Pelamar' },
     { id: 'participants', label: 'Data Peserta',           icon: 'user',       title: 'Data Peserta' },
-    { id: 'results',      label: 'Hasil Wawancara',        icon: 'clipboard',  title: 'Hasil Wawancara' },
-    { id: 'rekap',        label: 'Rekapitulasi',           icon: 'chart',      title: 'Rekapitulasi Penilaian Wawancara' },
     { id: 'export',       label: 'Ekspor Data',            icon: 'download',   title: 'Ekspor Data' },
   ],
 };
+
+/* Peta rubrik instrumen (id → item) untuk tampilan soal + rubrik penilaian */
+const INSTR_MAP = {};
+INSTRUMEN_25.forEach(x => { INSTR_MAP[x.id] = x; });
 
 /* ---------- Chip status koneksi Neon di topbar ---------- */
 
@@ -2908,7 +2477,6 @@ function navigate(view) {
 }
 
 async function renderView() {
-  gwCleanup(); // hentikan sesi terpandu aktif (timer autosave) saat pindah halaman
   const c = $('#content');
   const r = state.user ? state.user.role : null;
   const v = state.view;
@@ -2931,11 +2499,10 @@ async function renderView() {
     if (v === 'questions')    return adminQuestions(c, item.title);
     if (v === 'examiners')    return adminExaminers(c, item.title);
     if (v === 'distribusi')   return adminDistribusi(c, item.title);
-    if (v === 'panel')        return adminPanel(c, item.title);
     if (v === 'profil')       return profilView(c, item.title);
     if (v === 'participants') return adminPeserta(c, item.title);
+    if (v === 'penilaian')    return pcPenilaian(c, item.title);
     if (v === 'results')      return adminResults(c, item.title);
-    if (v === 'rekap')        return adminRekap(c, item.title);
     if (v === 'export')       return adminExport(c, item.title);
   }
   c.innerHTML = pageHead(item ? item.title : '') +
@@ -3021,11 +2588,11 @@ function bindLoginForm() {
 
 async function pesertaDashboard(c, title) {
   const me = state.user;
-  const assignments = await API.listAssignments();
-  const results = await API.listResults();
-  const myAsg = assignments.find(a => a.participant_id === me.id);
-  const myRes = results.find(r => r.participant_id === me.id);
-  const nSoal = myAsg ? myAsg.question_ids.length : 0;
+  const summaries = await API.listAssessmentSummaries(); // hanya penilaian FINAL dirinya
+  const finals = summaries.filter(s => s.status_penilaian === 'final');
+  const best = finals.length
+    ? finals.reduce((a, b) => (b.avg_nilai != null && (a == null || b.avg_nilai > a) ? b.avg_nilai : a), null)
+    : null;
 
   c.innerHTML = pageHead(title, '') +
     '<div class="grid-stats">' +
@@ -3033,21 +2600,21 @@ async function pesertaDashboard(c, title) {
         '<div class="stat-body"><div class="stat-val">' + (me.biodata_completed ? 'Lengkap' : 'Belum') + '</div>' +
         '<div class="stat-lbl">Status Biodata</div></div></div>' +
       '<div class="stat"><div class="stat-ic si-navy">' + icon('list') + '</div>' +
-        '<div class="stat-body"><div class="stat-val">' + nSoal + '</div>' +
-        '<div class="stat-lbl">Pertanyaan Ditugaskan</div></div></div>' +
-      '<div class="stat"><div class="stat-ic si-orange">' + icon('chart') + '</div>' +
-        '<div class="stat-body"><div class="stat-val">' + (myRes ? esc(STATUS_LABEL[myRes.status]) : 'Belum Ada') + '</div>' +
-        '<div class="stat-lbl">Status Hasil</div></div></div>' +
-      '<div class="stat"><div class="stat-ic si-green">' + icon('clipboard') + '</div>' +
-        '<div class="stat-body"><div class="stat-val">' + (myRes && myRes.total != null ? myRes.total : '-') + '</div>' +
-        '<div class="stat-lbl">Nilai Akhir</div></div></div>' +
+        '<div class="stat-body"><div class="stat-val">25</div>' +
+        '<div class="stat-lbl">Instrumen Wawancara (soal)</div></div></div>' +
+      '<div class="stat"><div class="stat-ic si-orange">' + icon('clipboard') + '</div>' +
+        '<div class="stat-body"><div class="stat-val">' + finals.length + '</div>' +
+        '<div class="stat-lbl">Penilaian Difinalisasi</div></div></div>' +
+      '<div class="stat"><div class="stat-ic si-green">' + icon('chart') + '</div>' +
+        '<div class="stat-body"><div class="stat-val">' + (best != null ? best : '-') + '</div>' +
+        '<div class="stat-lbl">Nilai Akhir (tertinggi, skala 10-100)</div></div></div>' +
     '</div>' +
     '<div class="card"><h2 class="card-title">Panduan Peserta</h2>' +
     '<ol class="steps">' +
       '<li>Lengkapi <b>Biodata</b> beserta unggahan <b>foto profil</b> (wajib).</li>' +
-      '<li>Cek menu <b>Daftar Pertanyaan</b> — pertanyaan tampil setelah pewawancara menetapkannya untuk Anda.</li>' +
-      '<li>Ikuti sesi wawancara sesuai daftar pertanyaan yang ditetapkan.</li>' +
-      '<li>Pantau <b>Hasil Wawancara</b> untuk melihat nilai per pertanyaan, catatan, dan status kelulusan.</li>' +
+      '<li>Kenali 25 pertanyaan pada menu <b>Instrumen Wawancara</b> — instrumen baku untuk semua peserta.</li>' +
+      '<li>Ikuti sesi wawancara sesuai jadwal; pewawancara menilai setiap pertanyaan dengan skala 10-100.</li>' +
+      '<li>Pantau <b>Hasil Wawancara</b> — nilai per pertanyaan, nilai akhir (rata-rata 25 soal), dan catatan tampil setelah penilaian difinalisasi.</li>' +
     '</ol></div>';
 }
 
@@ -3192,154 +2759,127 @@ async function onBioSubmit(e) {
   renderView();
 }
 
-async function pesertaQuestions(c, title) {
-  const me = state.user;
-  const [assignments, questions] = await Promise.all([
-    API.listAssignments(), API.listQuestions(),
-  ]);
-  const myAsg = assignments.find(a => a.participant_id === me.id);
-  const assigned = myAsg
-    ? myAsg.question_ids.map(qid => questions.find(q => q.id === qid)).filter(Boolean)
-    : [];
+/* Halaman Instrumen Wawancara (baca-saja, untuk peserta/pewawancara/superadmin):
+   25 pertanyaan baku dalam 5 kelompok A-E, masing-masing dengan rubrik
+   penilaian spesifik 5 rentang (10-29 ... 90-100). Rubrik dari konstanta
+   INSTRUMEN_25; daftar soal dari tabel questions (id) agar tepat 25 aktif. */
+async function instrumenView(c, title, noteText) {
+  const questions = await API.listQuestions();
+  const byId = {};
+  questions.forEach(q => { byId[q.id] = q; });
 
-  if (!assigned.length) {
-    c.innerHTML = pageHead(title) + emptyState('list', 'Belum ada pertanyaan',
-      'Pertanyaan akan tampil di sini setelah pewawancara menetapkan daftar pertanyaan untuk Anda.');
-    return;
-  }
+  const rubrikRow = (band, text) =>
+    '<tr><td class="rub-band">' + esc(band) + '</td><td>' + esc(text) + '</td></tr>';
 
-  const interviewer = myAsg ? await API.getUserName(myAsg.interviewer_id) : null;
+  const groups = ['A', 'B', 'C', 'D', 'E'].map(k => {
+    const items = INSTRUMEN_25.filter(x => x.kelompok === k && byId[x.id]);
+    const cards = items.map(x => {
+      const r = x.rubrik;
+      return '<div class="instr-card">' +
+        '<div class="instr-head"><span class="sr-no">' + x.id.replace('iw-', '') + '</span>' +
+          '<span class="chip">' + esc(x.aspek) + '</span></div>' +
+        '<p class="instr-q">' + esc(x.teks) + '</p>' +
+        '<details class="rubric"><summary>' + icon('list', 14) + ' Rubrik penilaian (10-100)</summary>' +
+          '<div class="table-wrap"><table class="table rub-table"><tbody>' +
+            rubrikRow('10-29 · Sangat Kurang', r['10-29']) +
+            rubrikRow('30-49 · Kurang', r['30-49']) +
+            rubrikRow('50-69 · Cukup', r['50-69']) +
+            rubrikRow('70-89 · Baik', r['70-89']) +
+            rubrikRow('90-100 · Sangat Baik', r['90-100']) +
+          '</tbody></table></div>' +
+        '</details>' +
+      '</div>';
+    }).join('');
+    return '<div class="instr-group"><h3 class="instr-group-title">' +
+      esc(INSTRUMEN_KELOMPOK[k]) + '</h3>' + (cards ||
+      '<p class="muted small">Soal kelompok ini tidak tersedia pada master database.</p>') + '</div>';
+  }).join('');
+
   c.innerHTML = pageHead(title) +
     '<div class="card">' +
-      '<div class="card-row"><h2 class="card-title">Daftar Pertanyaan Wawancara</h2>' +
-      '<span class="badge badge-blue">' + assigned.length + ' pertanyaan</span></div>' +
-      '<p class="muted small">Ditetapkan oleh ' + (interviewer ? esc(interviewer.name) : 'pewawancara') +
-      ' · ' + fmtDate(myAsg.updated_at) + '</p>' +
-      '<ol class="q-list">' +
-      assigned.map(q =>
-        '<li class="q-item"><span class="chip">' + esc(q.category) + '</span>' +
-        '<p class="q-text">' + esc(q.text) + '</p></li>').join('') +
-      '</ol>' +
-      '<p class="hint">Catatan: hanya pertanyaan yang dicentang oleh pewawancara yang tampil di halaman ini.</p>' +
-    '</div>';
+      '<h2 class="card-title">Instrumen Wawancara — 25 Pertanyaan Baku</h2>' +
+      '<p class="muted small">Instrumen baku seleksi tenaga medis dan tenaga kesehatan pada fasilitas ' +
+      'pelayanan kesehatan pemerintah (Dinas Kesehatan, Rumah Sakit, Puskesmas). ' +
+      (noteText || 'Penilaian dilakukan pewawancara dengan skala 10-100 per pertanyaan; ' +
+        'nilai akhir adalah rata-rata 25 pertanyaan.') + '</p>' +
+      '<p class="hint">Skala nilai: 10-29 Sangat Kurang · 30-49 Kurang · 50-69 Cukup · 70-89 Baik · 90-100 Sangat Baik. ' +
+      'Total nilai minimal 250, maksimal 2.500 (25 × 10-100).</p>' +
+    '</div>' +
+    (questions.length === 25
+      ? groups
+      : '<div class="banner banner-orange">' + icon('error', 16) +
+        ' Peringatan: master database memuat ' + questions.length + ' pertanyaan (seharusnya 25). ' +
+        'Hubungi Superadmin untuk menjalankan migrasi instrumen.</div>');
+}
+
+async function pesertaQuestions(c, title) {
+  return instrumenView(c, title,
+    'Sebagai peserta, Anda dapat mempelajari cakupan instrumen. Nilai dinilai pewawancara saat sesi wawancara.');
 }
 
 async function pesertaHasil(c, title) {
   const me = state.user;
-  const [assignments, results, questions] = await Promise.all([
-    API.listAssignments(), API.listResults(), API.listQuestions(),
-  ]);
-  const myAsg = assignments.find(a => a.participant_id === me.id);
-  const res = results.find(r => r.participant_id === me.id);
+  const summaries = await API.listAssessmentSummaries(); // hanya FINAL (filter di API)
 
-  if (!res) {
+  if (!summaries.length) {
     c.innerHTML = pageHead(title) + emptyState('chart', 'Hasil belum tersedia',
-      'Hasil tes akan tampil di sini setelah pewawancara melakukan penilaian.');
+      'Hasil tampil di sini setelah pewawancara menyelesaikan dan memfinalisasi penilaian Anda.');
     return;
   }
 
-  // Hasil gabungan panel (id 'ir-…') tidak memiliki satu pewawancara tunggal
-  const isPanel = String(res.id || '').startsWith('ir-');
-  const interviewer = !isPanel ? await API.getUserName(res.interviewer_id) : null;
-  const ids = (myAsg && myAsg.question_ids.length) ? myAsg.question_ids : Object.keys(res.scores || {});
-  const rows = ids.map((qid, i) => {
-    const q = questions.find(x => x.id === qid);
-    const v = res.scores ? res.scores[qid] : undefined;
-    return '<tr><td>' + (i + 1) + '</td><td>' +
-      (q ? esc(q.text) : '<i class="muted">(pertanyaan sudah dihapus)</i>') +
-      '</td><td class="td-num">' + (typeof v === 'number' ? v : '-') + '</td></tr>';
+  const cards = summaries.map(s => {
+    const kat = scoreCategory(s.avg_nilai);
+    return '<div class="card">' +
+      '<div class="rs-main">' +
+        '<div><span class="rs-num">' + (s.avg_nilai != null ? s.avg_nilai : '-') + '</span>' +
+        '<span class="rs-cap">Nilai Akhir (rata-rata 25 pertanyaan, skala 10-100)</span></div>' +
+        '<div class="rs-status">' + (kat ? '<span class="badge ' + kat.cls + '">' + esc(kat.label) + '</span>' : '') + '</div>' +
+      '</div>' +
+      '<div class="rs-meta">' +
+        '<p><span>Pewawancara:</span> ' + esc(s.interviewer_name) + '</p>' +
+        '<p><span>Jumlah pertanyaan dinilai:</span> ' + s.n_dinilai + '/25</p>' +
+        '<p><span>Total nilai:</span> ' + s.total_nilai + ' (min 250 · maks 2.500)</p>' +
+        '<p><span>Difinalisasi:</span> ' + (s.finalized_at ? fmtDate(s.finalized_at) : '-') + '</p>' +
+      '</div>' +
+      '<div class="card"><h3 class="card-title">Catatan Pewawancara</h3>' +
+        '<p class="small">' + (s.notes ? esc(s.notes) : '<i class="muted">Tidak ada catatan.</i>') + '</p></div>' +
+    '</div>';
   }).join('');
 
   c.innerHTML = pageHead(title) +
-    (res.status === 'menunggu'
-      ? '<div class="banner banner-orange">' + icon('clock', 16) +
-        ' Penilaian masih dalam proses. Nilai dapat berubah hingga status final ditetapkan pewawancara.</div>'
-      : '') +
-    '<div class="card result-summary">' +
-      '<div class="rs-main">' +
-        '<div><span class="rs-num">' + (res.total != null ? res.total : '-') + '</span>' +
-        '<span class="rs-cap">Total Nilai (rata-rata, skala 0–100)</span></div>' +
-        '<div class="rs-status">' + statusBadge(res.status) + '</div>' +
-      '</div>' +
-      '<div class="rs-meta">' +
-        '<p><span>Pewawancara:</span> ' + (isPanel
-          ? 'Panel pewawancara — hasil gabungan 3 pewawancara independen'
-          : (interviewer ? esc(interviewer.name) : '-')) + '</p>' +
-        '<p><span>Terakhir diperbarui:</span> ' + fmtDate(res.updated_at) + '</p>' +
-      '</div>' +
-    '</div>' +
-    '<div class="card"><h2 class="card-title">Nilai per Pertanyaan</h2>' +
-      '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th style="width:48px">No</th><th>Pertanyaan</th><th class="th-num" style="width:110px">Nilai</th></tr></thead>' +
-      '<tbody>' + (rows || '<tr><td colspan="3" class="muted">Belum ada nilai.</td></tr>') + '</tbody>' +
-      '</table></div>' +
-    '</div>' +
-    '<div class="card"><h2 class="card-title">Catatan Pewawancara</h2>' +
-      '<p class="small">' + (res.notes ? esc(res.notes) : '<i class="muted">Belum ada catatan.</i>') + '</p>' +
-    '</div>';
+    '<div class="banner banner-blue">' + icon('check', 16) +
+    ' Hanya penilaian yang sudah difinalisasi pewawancara yang tampil di halaman ini.</div>' + cards;
 }
 
 /* ==== BAGIAN 3 ==== */
 
 /* ============================== VIEW PEWAWANCARA ============================== */
 
-/* Badge status pelaksanaan wawancara: belum | sedang | sudah */
-function wStatusBadge(ws) {
-  const map = {
-    belum: ['badge-gray', 'Belum Diwawancarai'],
-    sedang: ['badge-orange', 'Sedang Diwawancarai'],
-    sudah: ['badge-green', 'Sudah Diwawancarai'],
-  };
-  const m = map[ws] || map.belum;
-  return '<span class="badge ' + m[0] + '">' + m[1] + '</span>';
-}
-
-/* ISO → nilai untuk <input type="datetime-local"> (zona waktu lokal) */
-function fmtLocalDT(iso) {
-  const d = new Date(iso);
-  if (!iso || Number.isNaN(d.getTime())) return '';
-  const p = (n) => String(n).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
-    'T' + p(d.getHours()) + ':' + p(d.getMinutes());
-}
-
 async function pcDashboard(c, title) {
   const me = state.user;
-  const [units, applicants, myPenilaian] = await Promise.all([
-    API.listMyUnits(), API.listMyApplicants(), API.listMyPenilaian(),
+  const [units, applicants] = await Promise.all([
+    API.listMyUnits(), API.listMyApplicants(),
   ]);
-  const belum = applicants.filter(a => a.w_status === 'belum').length;
-  const sedang = applicants.filter(a => a.w_status === 'sedang').length;
-  const sudah = applicants.filter(a => a.w_status === 'sudah').length;
-  const lulus = applicants.filter(a => a.result_status === 'lulus').length;
-  const tidak = applicants.filter(a => a.result_status === 'tidak_lulus').length;
-  const menunggu = applicants.filter(a =>
-    a.w_status !== 'belum' && (a.result_status == null || a.result_status === 'menunggu')).length;
-  const avgAll = avgOf(applicants.map(a => a.result_total).filter(v => v != null));
-  const pFinal = myPenilaian.filter(p => p.my_status === 'final').length;
-  const pDraft = myPenilaian.filter(p => p.my_status === 'draft').length;
-  const pBelum = myPenilaian.filter(p => p.my_status === 'belum_mulai').length;
-
-  const penRows = myPenilaian.map(p =>
-    '<tr>' +
-      '<td><div class="cell-user">' + avatarHTML(p, 32) + '<div>' +
-        '<div class="cu-name">' + esc(p.name) + '</div>' +
-        '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
-      '<td><span class="chip">' + esc(p.unit_name || '—') + '</span></td>' +
-      '<td>' + myStatusBadge(p.my_status) + '</td>' +
-      '<td class="td-num">' + (p.my_total != null ? p.my_total : '—') + '</td>' +
-      '<td><button type="button" class="btn btn-outline btn-sm" data-open-nilai="' + p.id + '">' +
-        (p.my_status === 'final' ? 'Lihat' : 'Nilai') + '</button></td>' +
-    '</tr>').join('');
+  const belum = applicants.filter(a => a.n_dinilai === 0).length;
+  const berjalan = applicants.filter(a => a.n_dinilai > 0 && a.status_penilaian !== 'final').length;
+  const sudah = applicants.filter(a => a.status_penilaian === 'final').length;
+  const totalNilaiAll = applicants.reduce((acc, a) => acc + (a.n_dinilai ? a.total_nilai : 0), 0);
+  const nNilaiAll = applicants.reduce((acc, a) => acc + a.n_dinilai, 0);
+  const avgAll = nNilaiAll ? Math.round((totalNilaiAll / nNilaiAll) * 100) / 100 : null;
 
   const rows = applicants.map(p =>
     '<tr>' +
       '<td><div class="cell-user">' + avatarHTML(p, 36) + '<div><div class="cu-name">' + esc(p.name) + '</div>' +
       '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
       '<td><span class="chip">' + esc(p.unit_name) + '</span></td>' +
-      '<td>' + wStatusBadge(p.w_status) + '</td>' +
-      '<td>' + (p.result_status ? statusBadge(p.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
-      '<td class="td-num">' + (p.result_total != null ? p.result_total : '—') + '</td>' +
+      '<td>' + (p.status_penilaian === 'final'
+        ? '<span class="badge badge-green">Final</span>'
+        : p.n_dinilai > 0
+          ? '<span class="badge badge-orange">' + p.n_dinilai + '/25 terisi</span>'
+          : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
+      '<td class="td-num">' + (p.n_dinilai ? p.total_nilai : '—') + '</td>' +
+      '<td class="td-num">' + (p.n_dinilai
+        ? Math.round((p.total_nilai / p.n_dinilai) * 100) / 100 : '—') + '</td>' +
     '</tr>').join('');
 
   c.innerHTML = pageHead(title) +
@@ -3354,41 +2894,18 @@ async function pcDashboard(c, title) {
     '</div>' +
     '<div class="grid-stats">' +
       statCard('users', 'si-blue', applicants.length, 'Total Pelamar Akses') +
-      statCard('clock', 'si-navy', belum, 'Belum Diwawancarai') +
-      statCard('clipboard', 'si-orange', sedang, 'Sedang Diwawancarai') +
-      statCard('check', 'si-green', sudah, 'Sudah Diwawancarai') +
+      statCard('clock', 'si-navy', belum, 'Belum Dinilai') +
+      statCard('clipboard', 'si-orange', berjalan, 'Penilaian Berjalan') +
+      statCard('check', 'si-green', sudah, 'Penilaian Final') +
     '</div>' +
     '<div class="grid-stats">' +
-      statCard('check', 'si-green', lulus, 'Hasil: Lulus') +
-      statCard('clock', 'si-orange', menunggu, 'Hasil: Menunggu Penilaian') +
-      statCard('x', 'si-red', tidak, 'Hasil: Tidak Lulus') +
-      statCard('chart', 'si-navy', avgAll != null ? avgAll : '-', 'Rata-rata Nilai') +
-    '</div>' +
-    '<div class="card"><div class="card-row"><h2 class="card-title">Penilaian Wawancara Anda</h2>' +
-      '<span class="badge badge-navy">' + myPenilaian.length + ' pelamar ditugaskan</span></div>' +
-      '<div class="grid-stats">' +
-        statCard('clock', 'si-gray', pBelum, 'Belum Dinilai') +
-        statCard('clipboard', 'si-orange', pDraft, 'Draft') +
-        statCard('check', 'si-green', pFinal, 'Final') +
-        statCard('users', 'si-navy', myPenilaian.length, 'Total Penugasan') +
-      '</div>' +
-      (penRows
-        ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th>Pelamar</th><th>Unit</th><th>Status Penilaian Anda</th><th class="th-num">Nilai Akhir Anda</th><th style="width:110px">Aksi</th></tr></thead>' +
-          '<tbody>' + penRows + '</tbody></table></div>'
-        : '<p class="muted small">Anda belum ditugaskan sebagai anggota panel pewawancara untuk pelamar mana pun. ' +
-          'Penugasan ditetapkan Superadmin melalui menu Panel Wawancara.</p>') +
-      '<p class="muted small">Penilaian Anda bersifat <b>independen dan rahasia</b> — nilai, catatan, dan rekomendasi ' +
-      'pewawancara lain tidak dapat Anda lihat, dan mereka tidak dapat melihat milik Anda.</p>' +
+      statCard('chart', 'si-navy', avgAll != null ? avgAll : '-', 'Rata-rata Nilai Per Soal (skala 10-100)') +
     '</div>' +
     '<div class="card"><h2 class="card-title">Ringkasan Pelamar Unit Anda</h2>' +
       '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Pelamar</th><th>Unit Formasi</th><th>Pelaksanaan</th><th>Status Hasil</th><th class="th-num">Nilai</th></tr></thead>' +
+      '<thead><tr><th>Pelamar</th><th>Unit Formasi</th><th>Status Penilaian</th><th class="th-num">Total Nilai</th><th class="th-num">Rata-rata</th></tr></thead>' +
       '<tbody>' + (rows || '<tr><td colspan="5" class="muted">Belum ada pelamar pada unit Anda.</td></tr>') + '</tbody>' +
       '</table></div></div>';
-
-  $$('button[data-open-nilai]', c).forEach(b =>
-    b.addEventListener('click', () => openScoreForm(b.dataset.openNilai)));
 }
 
 async function pcPeserta(c, title) {
@@ -3413,24 +2930,23 @@ async function pcPeserta(c, title) {
         ? '<span class="badge badge-green">Lengkap</span>'
         : '<span class="badge badge-orange">Belum</span>') + '</td>' +
       '<td><span class="chip">' + esc(p.unit_name) + '</span></td>' +
-      '<td>' + wStatusBadge(p.w_status) + '</td>' +
-      '<td>' + (p.n_soal ? p.n_soal + ' soal' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + (p.scheduled_at ? fmtDate(p.scheduled_at) : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (p.result_status ? statusBadge(p.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
-      '<td class="td-num">' + (p.result_total != null ? p.result_total : '—') + '</td>' +
+      '<td>' + (p.status_penilaian === 'final'
+        ? '<span class="badge badge-green">Final · ' + p.n_dinilai + '/25</span>'
+        : p.n_dinilai > 0
+          ? '<span class="badge badge-orange">Berjalan · ' + p.n_dinilai + '/25</span>'
+          : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
       '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-primary btn-sm" data-guided="' + p.id + '">' +
-          icon('clipboard', 14) + ' Wawancara Terpandu</button>' +
         '<button type="button" class="btn btn-outline btn-sm" data-detail="' + p.id + '">' + icon('eye', 14) + ' Detail</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" data-manage="' + p.id + '">' + icon('edit', 14) + ' Kelola Soal</button>' +
       '</div></td>' +
     '</tr>').join('');
 
   c.innerHTML = pageHead(title) +
     '<div class="card">' +
       '<h2 class="card-title">Daftar Pelamar Unit Formasi</h2>' +
-      '<p class="muted small">Hanya pelamar pada unit formasi dengan penugasan aktif dari Superadmin yang tampil di sini. ' +
-      'Klik <b>Kelola Soal</b> untuk memilih daftar pertanyaan yang diujikan beserta jadwal; klik <b>Detail</b> untuk melihat biodata dan hasil.</p>' +
+      '<p class="muted small">Menu ini <b>hanya untuk melihat</b> daftar peserta, identitas, formasi/profesi yang ' +
+      'dilamar, dan status penilaian. <b>Tidak ada aksi pertanyaan maupun penilaian di menu ini</b> — ' +
+      'seluruh penilaian dilakukan melalui menu <b>Penilaian Wawancara</b> (25 pertanyaan baku + pilihan nilai 10-100).</p>' +
       (units.length > 1
         ? '<div class="toolbar">' +
           '<select id="pc-unit-filter" class="input select-filter">' +
@@ -3442,7 +2958,7 @@ async function pcPeserta(c, title) {
         : '') +
       (filtered.length
         ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th>Pelamar</th><th>Biodata</th><th>Unit Formasi</th><th>Pelaksanaan</th><th>Soal</th><th>Jadwal</th><th>Status Hasil</th><th class="th-num">Nilai</th><th style="width:230px">Aksi</th></tr></thead>' +
+          '<thead><tr><th>Pelamar</th><th>Biodata</th><th>Unit Formasi</th><th>Jadwal</th><th>Status Penilaian (Anda)</th><th style="width:230px">Aksi</th></tr></thead>' +
           '<tbody>' + rows + '</tbody></table></div>'
         : emptyState('users', 'Tidak ada pelamar pada filter ini',
           'Belum ada pelamar yang ditempatkan Superadmin pada unit terpilih.')) +
@@ -3453,40 +2969,34 @@ async function pcPeserta(c, title) {
   }
   $$('button[data-detail]', c).forEach(btn =>
     btn.addEventListener('click', () => openApplicantDetail(btn.dataset.detail)));
-  $$('button[data-manage]', c).forEach(btn =>
-    btn.addEventListener('click', () => openAssignmentModal(btn.dataset.manage)));
-  $$('button[data-guided]', c).forEach(btn =>
-    btn.addEventListener('click', () => openGuidedInterview(btn.dataset.guided)));
 }
 
-/* Detail pelamar (akses divalidasi di lapisan data) */
+/* Detail peserta (baca-saja): identitas, formasi/profesi, dan status penilaian.
+   Tidak menampilkan pertanyaan maupun form penilaian — penilaian hanya di menu
+   Penilaian Wawancara. */
 async function openApplicantDetail(pid) {
-  let p;
+  let p, summaries;
   try {
-    p = await API.getApplicant(pid);
+    // getAssessment memvalidasi akses + menyertakan unit formasi & profil formasi
+    const a = await API.getAssessment(pid, state.user.id);
+    p = Object.assign({}, a.peserta);
+    summaries = await API.listAssessmentSummaries();
   } catch (err) {
     toast(err.message || 'Akses ditolak.', 'error');
     return;
   }
-  if (!p) return;
-  const [assignments, results, questions] = await Promise.all([
-    API.listAssignments(), API.listResults(), API.listQuestions(),
-  ]);
-  const asg = assignments.find(a => a.participant_id === pid);
-  const res = results.find(r => r.participant_id === pid);
-  const soal = asg ? asg.question_ids.map(qid => questions.find(q => q.id === qid)).filter(Boolean) : [];
+  const mine = summaries.find(s => s.participant_id === pid && s.interviewer_id === state.user.id);
+  const others = summaries.filter(s => s.participant_id === pid && s.interviewer_id !== state.user.id);
 
-  const soalRows = soal.map((q, i) => {
-    const v = res && res.scores ? res.scores[q.id] : undefined;
-    return '<li class="q-item"><span class="chip">' + esc(q.category) + '</span>' +
-      '<p class="q-text">' + esc(q.text) + '</p>' +
-      (typeof v === 'number' ? '<span class="badge badge-blue">' + v + '</span>' : '') +
-      '</li>';
-  }).join('');
-  const w = asg && asg.question_ids.length ? (res ? 'sudah' : 'sedang') : 'belum';
+  const otherRows = others.map(s =>
+    '<p><span>' + esc(s.interviewer_name) + ':</span> ' +
+    (s.status_penilaian === 'final'
+      ? '<span class="badge badge-green">Final</span> · '
+      : '') + s.n_dinilai + '/25 dinilai' +
+    (s.avg_nilai != null ? ' · rata-rata ' + s.avg_nilai : '') + '</p>').join('');
 
   openModal({
-    title: 'Detail Pelamar',
+    title: 'Detail Peserta',
     wide: true,
     body:
       '<div class="card-row">' + avatarHTML(p, 60) +
@@ -3500,866 +3010,392 @@ async function openApplicantDetail(pid) {
         '<p><span>Biodata:</span> ' + (p.biodata_completed
           ? '<span class="badge badge-green">Lengkap</span>'
           : '<span class="badge badge-orange">Belum Lengkap</span>') + '</p>' +
-        '<p><span>Status Pelaksanaan:</span> ' + wStatusBadge(w) + '</p>' +
-        '<p><span>Jadwal:</span> ' + (asg && asg.scheduled_at ? fmtDate(asg.scheduled_at) : '—') + '</p>' +
-        (res
-          ? '<p><span>Hasil:</span> ' + statusBadge(res.status) +
-            ' · Total <b>' + (res.total != null ? res.total : '—') + '</b></p>' +
-            '<p><span>Catatan:</span> ' + (res.notes ? esc(res.notes) : '—') + '</p>'
-          : '<p><span>Hasil:</span> <span class="badge badge-gray">Belum dinilai</span></p>') +
+        '<p><span>Unit Formasi:</span> ' + (p.unit_name ? esc(p.unit_name) : '—') + '</p>' +
       '</div>' +
-      '<div style="margin-top:14px"><h4 class="card-title">Pertanyaan Diujikan (' + soal.length + ')</h4>' +
-      '<ol class="q-list">' + (soalRows || '<p class="muted">Belum ada pertanyaan ditugaskan.</p>') + '</ol></div>',
+      '<div style="margin-top:12px"><h4 class="card-title">Formasi / Profesi yang Dilamar</h4>' +
+      '<p class="small">' + (p.nama_formasi
+        ? esc(p.nama_formasi) + (p.kode_formasi ? ' (' + esc(p.kode_formasi) + ')' : '') +
+          (p.jenis_tenaga ? ' · ' + esc(p.jenis_tenaga) : '') + (p.profesi ? ' · ' + esc(p.profesi) : '')
+        : '<i class="muted">Belum ada profil formasi (lengkapi melalui menu Profil Pelamar).</i>') + '</p></div>' +
+      '<div style="margin-top:12px"><h4 class="card-title">Status Penilaian</h4>' +
+      '<div class="detail-meta">' +
+        '<p><span>Penilaian Anda:</span> ' + (mine
+          ? (mine.status_penilaian === 'final' ? '<span class="badge badge-green">Final</span> · ' : '<span class="badge badge-orange">Draft</span> · ') +
+            mine.n_dinilai + '/25 dinilai' + (mine.avg_nilai != null ? ' · rata-rata sementara ' + mine.avg_nilai : '')
+          : '<span class="badge badge-gray">Belum ada penilaian</span>') + '</p>' +
+        (otherRows ? otherRows : '') +
+      '</div></div>',
     footer: '<button type="button" class="btn btn-primary" data-close>Tutup</button>',
   });
 }
 
-async function openAssignmentModal(pid) {
-  let p, questions, assignments;
-  try {
-    // Akses divalidasi di lapisan data — pelamar di luar unit aktif → ditolak
-    p = await API.getApplicant(pid);
-    questions = await API.listQuestions();
-    assignments = await API.listAssignments();
-  } catch (err) {
-    toast(err.message || 'Akses ditolak.', 'error');
-    return;
-  }
-  if (!p) return;
-  const asg = assignments.find(a => a.participant_id === pid);
-  const checked = new Set(asg ? asg.question_ids : []);
-
-  const items = questions.map(q =>
-    '<label class="check-item">' +
-      '<input type="checkbox" data-qid="' + q.id + '"' + (checked.has(q.id) ? ' checked' : '') + '>' +
-      '<span class="chip">' + esc(q.category) + '</span>' +
-      '<span class="ci-text">' + esc(q.text) + '</span>' +
-    '</label>').join('');
-
-  openModal({
-    title: 'Kelola Pertanyaan — ' + p.name,
-    wide: true,
-    body: '<p class="muted small">Peserta: <b>' + esc(p.name) + '</b> (@' + esc(p.username) + '). ' +
-          'Centang pertanyaan yang akan diujikan, atur jadwal bila perlu, lalu simpan.</p>' +
-          '<div class="field"><label for="asg-jadwal">Jadwal Wawancara (opsional)</label>' +
-          '<input type="datetime-local" id="asg-jadwal" value="' + fmtLocalDT(asg ? asg.scheduled_at : null) + '"></div>' +
-          '<div class="check-list" id="asg-list">' +
-          (items || '<p class="muted">Master daftar pertanyaan masih kosong. Minta Superadmin menambahkan pertanyaan.</p>') +
-          '</div>',
-    footer: '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-            '<button type="button" class="btn btn-primary" id="asg-save">' + icon('check', 16) + ' Simpan Penugasan</button>',
-  });
-
-  $('#asg-save').addEventListener('click', async () => {
-    const qids = $$('#asg-list input:checked').map(i => i.dataset.qid);
-    if (!qids.length) {
-      toast('Pilih minimal satu pertanyaan.', 'error');
-      return;
-    }
-    const jadwalEl = $('#asg-jadwal');
-    const scheduled_at = jadwalEl && jadwalEl.value ? new Date(jadwalEl.value).toISOString() : null;
-    try {
-      await API.saveAssignment({
-        participant_id: pid,
-        interviewer_id: state.user.id,
-        question_ids: qids,
-        scheduled_at: scheduled_at,
-      });
-    } catch (err) {
-      toast(err.message || 'Gagal menyimpan penugasan.', 'error');
-      return;
-    }
-    closeModal();
-    toast('Penugasan tersimpan: ' + qids.length + ' pertanyaan ditetapkan.', 'success');
-    renderView();
-  });
-}
-
 async function pcMaster(c, title) {
-  const questions = await API.listQuestions();
-  const rows = questions.map((q, i) =>
-    '<tr><td>' + (i + 1) + '</td><td>' + esc(q.text) + '</td>' +
-    '<td><span class="chip">' + esc(q.category) + '</span></td>' +
-    '<td>' + fmtDate(q.created_at) + '</td></tr>').join('');
-
-  c.innerHTML = pageHead(title) +
-    '<div class="card">' +
-      '<h2 class="card-title">Master Daftar Pertanyaan</h2>' +
-      '<p class="muted small">Master pertanyaan dikelola oleh Superadmin. Gunakan menu <b>Peserta Tes</b> ' +
-      'untuk memilih pertanyaan yang diujikan kepada setiap peserta.</p>' +
-      (questions.length
-        ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th style="width:48px">No</th><th>Pertanyaan</th><th style="width:150px">Kategori</th><th style="width:150px">Ditambahkan</th></tr></thead>' +
-          '<tbody>' + rows + '</tbody></table></div>'
-        : emptyState('list', 'Belum ada pertanyaan', 'Superadmin belum menambahkan pertanyaan pada master list.')) +
-    '</div>';
+  return instrumenView(c, title,
+    'Gunakan menu Penilaian Wawancara untuk memberi nilai 10-100 pada setiap pertanyaan.');
 }
 
-/* ============================== PENILAIAN WAWANCARA INDEPENDEN ==============================
-   Setiap pewawancara menilai PELAMAR YANG DITUGASKAN KE PADANYA secara mandiri.
-   Data pewawancara lain (nilai, catatan, rekomendasi, total) tidak pernah diambil
-   dari database — API.getScoringData hanya mengembalikan sesi & skor milik sendiri. */
-
-/* Badge status penilaian milik pewawancara sendiri */
-function myStatusBadge(st) {
-  const map = {
-    belum_mulai: ['badge-gray', 'Belum Dinilai'],
-    draft: ['badge-orange', 'Draft (Simpan Sementara)'],
-    final: ['badge-green', 'Final — Terkunci'],
-  };
-  const m = map[st] || map.belum_mulai;
-  return '<span class="badge ' + m[0] + '">' + m[1] + '</span>';
-}
-
-/* Nilai sementara (bobot × jawaban) untuk pratinjau langsung di form */
-function iwWeightedAvg(entries) {
-  // entries: [{ score, weight }] — hanya yang bernilai angka
-  let wsum = 0, vsx = 0, n = 0;
-  entries.forEach(e => {
-    if (typeof e.score !== 'number' || Number.isNaN(e.score)) return;
-    const w = (e.weight > 0 ? Number(e.weight) : 0) || 1;
-    wsum += w; vsx += e.score * w; n++;
-  });
-  if (!n) return null;
-  return { value: Math.round((vsx / wsum) * 100) / 100, filled: n };
-}
+/* ==================== MENU PENILAIAN WAWANCARA (pusat tunggal) ====================
+   Satu-satunya pusat pelaksanaan wawancara dan penilaian (pewawancara &
+   superadmin): daftar peserta tanggung jawab, identitas & formasi, seluruh 25
+   pertanyaan baku beserta rubrik penilaian, pilihan nilai 10-100, kategori
+   otomatis per pertanyaan, progres penilaian, total & rata-rata sementara,
+   tombol simpan, dan tombol finalisasi (gate 25/25 divalidasi di server). */
 
 async function pcPenilaian(c, title) {
-  const mine = await API.listMyPenilaian();
-
-  if (!mine.length) {
-    c.innerHTML = pageHead(title) + emptyState('clipboard', 'Belum ada penugasan penilaian',
-      'Superadmin menetapkan maksimal 3 pewawancara per pelamar melalui menu "Panel Wawancara". ' +
-      'Setelah Anda ditugaskan, pelamar akan muncul di sini dan Anda dapat menilai secara mandiri.');
-    return;
+  const me = state.user;
+  const pid = state.penilaianPid;
+  if (pid) {
+    try {
+      return await renderPenilaianForm(c, title, pid);
+    } catch (err) {
+      state.penilaianPid = null;
+      toast(err.message || 'Gagal membuka penilaian.', 'error');
+    }
   }
 
-  const rows = mine.map(p =>
-    '<tr>' +
-      '<td><div class="cell-user">' + avatarHTML(p, 36) + '<div>' +
-        '<div class="cu-name">' + esc(p.name) + '</div>' +
-        '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
+  const candidates = await API.listCandidates();
+  const summaries = me.role === 'superadmin' ? await API.listAssessmentSummaries() : [];
+  const byPid = {};
+  summaries.forEach(s => {
+    if (!byPid[s.participant_id]) byPid[s.participant_id] = [];
+    byPid[s.participant_id].push(s);
+  });
+
+  const rows = candidates.map(p => {
+    const others = (byPid[p.id] || []).filter(s => s.interviewer_id !== me.id);
+    const othersTxt = others.length
+      ? others.map(s => esc(s.interviewer_name) + ' ' + s.n_dinilai + '/25' +
+          (s.status_penilaian === 'final' ? ' (final)' : '')).join(' · ')
+      : '';
+    return '<tr>' +
+      '<td><div class="cell-user">' + avatarHTML(p, 36) + '<div><div class="cu-name">' + esc(p.name) + '</div>' +
+      '<div class="cu-sub">@' + esc(p.username) + '</div></div></div></td>' +
       '<td><span class="chip">' + esc(p.unit_name || '—') + '</span></td>' +
-      '<td>' + (p.profesi ? '<span class="badge badge-blue">' + esc(p.profesi) + '</span>' : '<span class="muted">—</span>') +
-        (p.nama_formasi ? '<div class="cu-sub">' + esc(p.nama_formasi) + '</div>' : '') + '</td>' +
-      '<td>' + myStatusBadge(p.my_status) + '</td>' +
-      '<td class="td-num">' + (p.my_total != null ? p.my_total : '—') + '</td>' +
-      '<td>' + (p.my_updated ? fmtDate(p.my_updated) : '<span class="muted">—</span>') + '</td>' +
-      '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-primary btn-sm" data-nilai="' + p.id + '">' +
-          icon('edit', 14) + ' ' + (p.my_status === 'final' ? 'Lihat Penilaian' : (p.my_status === 'draft' ? 'Lanjutkan' : 'Mulai Menilai')) + '</button>' +
-        (p.my_status !== 'final'
-          ? '<button type="button" class="btn btn-outline btn-sm" data-guided="' + p.id + '">' +
-            icon('clipboard', 14) + ' Terpandu</button>'
-          : '') +
-      '</div></td>' +
-    '</tr>').join('');
+      '<td>' + (p.nama_formasi ? esc(p.nama_formasi) : '<span class="muted">—</span>') + '</td>' +
+      '<td>' + (p.status_penilaian === 'final'
+        ? '<span class="badge badge-green">Final · ' + p.n_dinilai + '/25</span>'
+        : p.n_dinilai > 0
+          ? '<span class="badge badge-orange">Draft · ' + p.n_dinilai + '/25</span>'
+          : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
+      '<td class="td-num">' + (p.n_dinilai ? p.total_nilai : '—') + '</td>' +
+      '<td class="td-num">' + (p.n_dinilai ? Math.round((p.total_nilai / p.n_dinilai) * 100) / 100 : '—') + '</td>' +
+      (me.role === 'superadmin' ? '<td class="pen-others">' + (othersTxt || '<span class="muted">—</span>') + '</td>' : '') +
+      '<td><button type="button" class="btn btn-primary btn-sm" data-open="' + p.id + '">' +
+        icon('clipboard', 14) + ' Buka Penilaian</button></td>' +
+    '</tr>';
+  }).join('');
 
   c.innerHTML = pageHead(title) +
-    '<div class="banner banner-blue">' + icon('check', 16) +
-      ' Penilaian Anda <b>independen dan rahasia</b>: nilai, catatan, dan rekomendasi pewawancara lain tidak tampil di halaman ini. ' +
-      'Gunakan <b>Simpan Sementara</b> untuk melanjutkan nanti, dan <b>Finalisasi</b> untuk mengunci nilai akhir Anda.</div>' +
     '<div class="card">' +
-      '<h2 class="card-title">Pelamar yang Anda Nilai</h2>' +
-      '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Pelamar</th><th>Unit Formasi</th><th>Profesi / Formasi</th><th>Status Penilaian Anda</th>' +
-      '<th class="th-num">Nilai Akhir Anda</th><th>Terakhir Disimpan</th><th style="width:190px">Aksi</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody></table></div>' +
+      '<h2 class="card-title">Pilih Peserta untuk Dinilai</h2>' +
+      '<p class="muted small">Pusat tunggal pelaksanaan wawancara dan penilaian: seluruh 25 pertanyaan baku ' +
+      'beserta rubrik, pilihan nilai 10-100 per pertanyaan, kategori otomatis, progres, total &amp; rata-rata, dan finalisasi. ' +
+      (me.role === 'superadmin'
+        ? 'Sebagai Superadmin, Anda dapat menilai atau mengoreksi peserta mana pun — setiap perubahan penilaian final tercatat pada Audit Log.'
+        : 'Anda hanya melihat peserta pada unit formasi penugasan aktif Anda; penilaian Anda tersimpan independen dari pewawancara lain.') + '</p>' +
+      (candidates.length
+        ? '<div class="table-wrap"><table class="table">' +
+          '<thead><tr><th>Peserta</th><th>Unit Formasi</th><th>Formasi</th><th>Status Penilaian (Anda)</th><th class="th-num">Total</th><th class="th-num">Rata-rata</th>' +
+          (me.role === 'superadmin' ? '<th>Penilaian Pewawancara</th>' : '') + '<th style="width:170px">Aksi</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody></table></div>'
+        : emptyState('clipboard', 'Belum ada peserta tanggung jawab',
+          me.role === 'pewawancara'
+            ? 'Belum ada pelamar pada unit formasi penugasan aktif Anda. Hubungi Superadmin melalui menu Distribusi Pelamar.'
+            : 'Belum ada pelamar terdaftar.')) +
     '</div>';
 
-  $$('button[data-nilai]', c).forEach(btn =>
-    btn.addEventListener('click', () => openScoreForm(btn.dataset.nilai)));
-  $$('button[data-guided]', c).forEach(btn =>
-    btn.addEventListener('click', () => openGuidedInterview(btn.dataset.guided)));
+  $$('button[data-open]', c).forEach(btn =>
+    btn.addEventListener('click', () => {
+      state.penilaianPid = btn.dataset.open;
+      renderView();
+    }));
 }
 
-/* Form penilaian per pelamar (dikelompokkan per kategori, nilai + catatan) */
-async function openScoreForm(pid) {
-  let data;
-  try {
-    data = await API.getScoringData(pid);
-  } catch (err) {
-    toast(err.message || 'Akses ditolak.', 'error');
-    return;
-  }
-  const a = data.applicant;
-  const s = data.session;
-  const isFinal = !!(s && s.status === 'final');
-  window.__iwApplicantId = pid; // untuk autosave
-  const scoreMap = {};
-  data.scores.forEach(sc => { scoreMap[sc.question_id] = sc; });
+/* Halaman penilaian satu peserta: seluruh 25 pertanyaan + rubrik + pilihan
+   nilai 10-100 + ringkasan progres/total/rata-rata + simpan + finalisasi. */
+async function renderPenilaianForm(c, title, pid) {
+  const me = state.user;
+  const a = await API.getAssessment(pid, me.id);
+  const p = a.peserta;
+  const st = {
+    pid: pid,
+    scores: Object.assign({}, a.scores),
+    notes: a.assessment ? (a.assessment.notes || '') : '',
+    status: a.assessment ? a.assessment.status : 'draft',
+  };
+  const locked = st.status === 'final' && me.role !== 'superadmin';
 
-  // Kelompokkan pertanyaan per kategori
-  const byCat = [];
-  data.questions.forEach(q => {
-    let g = byCat.find(x => x.catId === q.category_id);
-    if (!g) { g = { catId: q.category_id, name: q.category_name || q.category, questions: [] }; byCat.push(g); }
-    g.questions.push(q);
-  });
+  const globalNo = {};
+  a.questions.forEach((q, i) => { globalNo[q.id] = i + 1; });
 
-  const catBlocks = byCat.map((g, gi) => {
-    const qRows = g.questions.map((q, qi) => {
-      const sc = scoreMap[q.id];
-      const val = sc && typeof sc.score === 'number' ? sc.score : '';
-      const note = sc ? (sc.note || '') : '';
-      return '<div class="iw-row" data-qid="' + q.id + '">' +
-        '<div class="iw-main">' +
-          '<div class="iw-no">' + (gi + 1) + '.' + (qi + 1) + '</div>' +
-          '<div class="iw-text">' +
-            '<p class="q-text">' + esc(q.text) + '</p>' +
-            (q.description ? '<p class="iw-ind">' + esc(q.description) + '</p>' : '') +
-            '<div class="iw-meta">' +
-              (q.code ? '<span class="chip">' + esc(q.code) + '</span>' : '') +
-              '<span class="badge badge-navy">Bobot ' + (q.weight || 1) + '</span>' +
-              '<span class="badge badge-gray">Skor ' + q.min_score + '–' + q.max_score + '</span>' +
-            '</div>' +
-          '</div>' +
-          '<div class="iw-inputs">' +
-            '<input type="number" class="input iw-score" min="' + q.min_score + '" max="' + q.max_score + '" ' +
-              'inputmode="numeric" placeholder="' + q.min_score + '–' + q.max_score + '" data-score="' + q.id + '" ' +
-              'value="' + (val === '' ? '' : val) + '"' + (isFinal ? ' disabled' : '') + '>' +
-            '<input type="text" class="input iw-note" placeholder="Catatan penilaian (opsional)" data-note="' + q.id + '" ' +
-              'value="' + esc(note) + '"' + (isFinal ? ' disabled' : '') + ' maxlength="500">' +
-          '</div>' +
+  const questionBlock = (q) => {
+    const item = INSTR_MAP[q.id];
+    const cur = st.scores[q.id];
+    const kat = scoreCategory(cur);
+    const r = item ? item.rubrik : null;
+    const bandLabel = (band) => scoreCategory(
+      band === '10-29' ? 10 : band === '30-49' ? 30 : band === '50-69' ? 50 : band === '70-89' ? 70 : 90).label;
+    const rubTable = r
+      ? '<div class="table-wrap"><table class="table rub-table"><tbody>' +
+        Object.keys(r).map(band =>
+          '<tr><td class="rub-band">' + esc(band) + ' · ' + esc(bandLabel(band)) + '</td><td>' +
+          esc(r[band]) + '</td></tr>').join('') +
+        '</tbody></table></div>'
+      : '<p class="muted small">Rubrik tidak tersedia untuk soal ini.</p>';
+    return '<div class="score-row">' +
+      '<div class="sr-text">' +
+        '<div><span class="sr-no">' + globalNo[q.id] + '</span>' +
+          '<span class="chip">' + esc(item ? item.aspek : q.category) + '</span>' +
+          '<span class="badge ' + (typeof cur === 'number' && kat ? kat.cls : 'badge-gray') + '" id="kat-' + q.id + '">' +
+          (typeof cur === 'number' ? cur + (kat ? ' · ' + kat.label : '') : 'Belum dinilai') + '</span></div>' +
+        '<p>' + esc(q.text) + '</p>' +
+      '</div>' +
+      '<div class="sr-score">' +
+        '<div class="score-choices" data-q="' + q.id + '">' +
+        SCORE_CHOICES.map(v =>
+          '<button type="button" class="score-btn' + (cur === v ? ' selected' : '') + '" data-v="' + v + '"' +
+          (locked ? ' disabled' : '') + '>' + v + '</button>').join('') +
         '</div>' +
-      '</div>';
-    }).join('');
-    return '<div class="card iw-cat" data-cat="' + g.catId + '">' +
-      '<div class="card-row"><h3 class="iw-cat-title">' + esc(g.name) + '</h3>' +
-        '<div class="iw-cat-sum"><span class="small muted">Terisi <b data-fill="' + g.catId + '">0/' + g.questions.length + '</b></span>' +
-        '<span class="badge badge-blue">Nilai kategori: <b data-sub="' + g.catId + '">—</b></span></div></div>' +
-      qRows + '</div>';
+        (locked
+          ? '<p class="hint">Penilaian final — terkunci untuk Pewawancara' +
+            (me.role === 'superadmin' ? '. Sebagai Superadmin Anda dapat mengoreksi (tercatat di Audit Log).' : '.') + '</p>'
+          : '') +
+        '<details class="rubric"><summary>' + icon('list', 14) + ' Rubrik penilaian pertanyaan ini</summary>' +
+          rubTable + '</details>' +
+      '</div>' +
+    '</div>';
+  };
+
+  const byKelompok = ['A', 'B', 'C', 'D', 'E'].map(k => {
+    const items = a.questions.filter(q => INSTR_MAP[q.id] && INSTR_MAP[q.id].kelompok === k);
+    if (!items.length) return '';
+    return '<div class="instr-group"><h3 class="instr-group-title">' +
+      esc(INSTRUMEN_KELOMPOK[k]) + '</h3>' +
+      items.map(questionBlock).join('') + '</div>';
   }).join('');
 
-  const rec = s ? (s.recommendation || '') : '';
-  const recSel =
-    '<option value=""' + (!rec ? ' selected' : '') + '>— Pilih rekomendasi —</option>' +
-    '<option value="lulus"' + (rec === 'lulus' ? ' selected' : '') + '>Lulus</option>' +
-    '<option value="tidak_lulus"' + (rec === 'tidak_lulus' ? ' selected' : '') + '>Tidak Lulus</option>';
+  const statBlock = (ic, cls, idv, idl, val, lbl) =>
+    '<div class="stat"><div class="stat-ic ' + cls + '">' + icon(ic) + '</div>' +
+      '<div class="stat-body"><div class="stat-val" id="' + idv + '">' + val + '</div>' +
+      '<div class="stat-lbl" id="' + idl + '">' + lbl + '</div></div></div>';
 
-  $('#content').innerHTML = pageHead('Penilaian Wawancara — ' + a.name,
-      '<button type="button" class="btn btn-ghost btn-sm" id="iw-back">' + icon('x', 14) + ' Kembali ke Daftar</button>') +
-    (isFinal
-      ? '<div class="banner banner-green">' + icon('check', 16) +
-        ' Penilaian Anda untuk pelamar ini telah <b>DIFINALISASI dan TERKUNCI</b>' +
-        (s.finalized_at ? ' pada ' + fmtDate(s.finalized_at) : '') +
-        '. Perubahan hanya dapat dilakukan bila Superadmin membuka kembali penilaian Anda.</div>'
-      : '<div class="banner banner-blue">' + icon('clock', 16) +
-        ' Nilai belum final — Anda dapat <b>Simpan Sementara</b> kapan saja dan melanjutkannya kembali.</div>') +
-    '<div class="card"><div class="card-row">' +
-      '<div class="cell-user">' + avatarHTML(a, 48) + '<div>' +
-        '<div class="cu-name">' + esc(a.name) + (a.gelar ? ', ' + esc(a.gelar) : '') + '</div>' +
-        '<div class="cu-sub">@' + esc(a.username) + ' · ' + esc(a.unit_name || '-') + '</div></div></div>' +
-      '<div class="text-right">' +
-        (a.profesi ? '<span class="badge badge-blue">' + esc(a.profesi) + '</span> ' : '') +
-        (a.nama_formasi ? '<span class="badge badge-navy">' + esc(a.nama_formasi) + '</span> ' : '') +
-        myStatusBadge(isFinal ? 'final' : (s ? 'draft' : 'belum_mulai')) +
-        '<div class="small muted" style="margin-top:4px">' +
-        (s && s.updated_at ? 'Terakhir disimpan ' + fmtDate(s.updated_at) : 'Belum pernah disimpan') + '</div>' +
-      '</div>' +
-    '</div>' +
-    '<p class="muted small">Total nilai akhir Anda dihitung otomatis: Σ(nilai pertanyaan × bobot) ÷ Σ(bobot). ' +
-    'Jika seluruh bobot sama, hasilnya sama dengan rata-rata nilai seluruh pertanyaan.</p></div>' +
-    '<div id="iw-area">' + catBlocks + '</div>' +
-    '<div class="card iw-summary">' +
+  c.innerHTML = pageHead(title, '<button type="button" class="btn btn-ghost btn-sm" id="pen-back">' + icon('x', 14) + ' Kembali ke Daftar</button>') +
+    '<div class="card">' +
       '<div class="card-row">' +
-        '<h2 class="card-title">Ringkasan Penilaian Anda</h2>' +
-        '<div class="iw-total">Nilai akhir (pratinjau): <b id="iw-total">' +
-          (isFinal && s.total_score != null ? s.total_score : '—') + '</b>' +
-          '<span class="small muted"> dari ' + data.questions.length + ' pertanyaan</span></div>' +
+        '<div class="cell-user">' + avatarHTML(p, 44) + '<div>' +
+          '<div class="cu-name">' + esc(p.name) + '</div>' +
+          '<div class="cu-sub">@' + esc(p.username) +
+          (p.unit_name ? ' · ' + esc(p.unit_name) : '') +
+          (p.nama_formasi ? ' · Formasi: ' + esc(p.nama_formasi) + (p.kode_formasi ? ' (' + esc(p.kode_formasi) + ')' : '') : '') +
+          (p.no_registrasi ? ' · Reg: ' + esc(p.no_registrasi) : '') + '</div>' +
+        '</div></div>' +
+        '<div class="text-right">' +
+          (st.status === 'final'
+            ? '<span class="badge badge-green">Penilaian Final' + (me.role === 'superadmin' ? ' — mode koreksi Superadmin' : '') + '</span>'
+            : '<span class="badge badge-orange">Draft</span>') +
+        '</div>' +
       '</div>' +
-      '<div class="form-grid">' +
-        '<div class="field field-full"><label for="iw-notes">Catatan / Rekomendasi Umum</label>' +
-          '<textarea id="iw-notes" rows="3" maxlength="2000" placeholder="Kesimpulan wawancara, kelebihan, kekurangan, rekomendasi Anda..." ' +
-          (isFinal ? ' disabled' : '') + '>' + esc(s ? (s.notes || '') : '') + '</textarea></div>' +
-        '<div class="field"><label for="iw-rec">Rekomendasi Akhir ' + (isFinal ? '' : '<span class="req">*</span>') + '</label>' +
-          '<select id="iw-rec"' + (isFinal ? ' disabled' : '') + '>' + recSel + '</select>' +
-          '<p class="hint">Rekomendasi dipakai bersama pewawancara lain untuk status akhir pelamar; ' +
-          'isinya tidak terlihat oleh pewawancara lain.</p></div>' +
+      '<p class="hint">Berikan <b>satu nilai 10-100 (kelipatan 10)</b> pada setiap pertanyaan; kategori tampil otomatis. ' +
+      'Nilai akhir = total ÷ 25 (min 10, maks 100) dan hanya sah setelah seluruh 25 pertanyaan dinilai lalu difinalisasi. ' +
+      'Nilai tersimpan di database — aman terhadap refresh halaman.</p>' +
+    '</div>' +
+    '<div class="score-summary-card">' +
+      '<div class="grid-stats">' +
+        statBlock('clipboard', 'si-blue', 'pen-n', 'pen-n-lbl', '0/25', 'Progres Penilaian') +
+        statBlock('chart', 'si-navy', 'pen-total', 'pen-total-lbl', '0', 'Total Nilai Sementara') +
+        statBlock('chart', 'si-orange', 'pen-avg', 'pen-avg-lbl', '-', 'Rata-rata Sementara') +
+        statBlock('check', 'si-blue', 'pen-final', 'pen-final-lbl', 'Belum', 'Nilai Akhir (Total ÷ 25)') +
       '</div>' +
-      (isFinal
-        ? '<div class="form-foot"><button type="button" class="btn btn-outline" id="iw-back2">Kembali ke Daftar</button></div>'
-        : '<div class="form-foot">' +
-          '<button type="button" class="btn btn-outline" id="iw-save-draft">' + icon('clock', 15) + ' Simpan Sementara</button>' +
-          '<button type="button" class="btn btn-success" id="iw-finalize">' + icon('check', 15) + ' Finalisasi Penilaian</button>' +
-          '</div>') +
+      '<div class="progress-line"><div class="progress-bar" id="pen-progress"></div></div>' +
+    '</div>' +
+    byKelompok +
+    '<div class="card">' +
+      '<div class="field field-full"><label for="pen-notes">Catatan Wawancara</label>' +
+        '<textarea id="pen-notes" rows="3" placeholder="Catatan hasil wawancara: kelebihan, kekurangan, rekomendasi..." ' +
+        (locked ? 'disabled' : '') + '>' + esc(st.notes) + '</textarea></div>' +
+      '<div class="form-foot">' +
+        '<button type="button" class="btn btn-primary" id="pen-save">' + icon('check', 16) + ' Simpan Penilaian</button>' +
+        '<button type="button" class="btn btn-outline" id="pen-final-btn" disabled>' + icon('check', 16) + ' Finalisasi Penilaian</button>' +
+        (st.status === 'final' && me.role === 'superadmin'
+          ? '<button type="button" class="btn btn-danger" id="pen-reopen">' + icon('edit', 15) + ' Buka Finalisasi (koreksi)</button>'
+          : '') +
+      '</div>' +
     '</div>';
 
-  const gather = () => {
-    const entries = [];
-    $$('#iw-area .iw-row').forEach(row => {
-      const qid = row.dataset.qid;
-      const scoreEl = row.querySelector('input[data-score="' + qid + '"]');
-      const noteEl = row.querySelector('input[data-note="' + qid + '"]');
-      const v = scoreEl && scoreEl.value.trim() !== '' ? Number(scoreEl.value) : null;
-      entries.push({ question_id: qid, score: v, note: noteEl ? noteEl.value.trim() : '' });
-    });
-    return entries;
+  bindPenilaianForm(pid, a, st, locked);
+}
+
+function bindPenilaianForm(pid, a, st, locked) {
+  const me = state.user;
+  const area = $('#content');
+
+  const prog = () => {
+    const vals = Object.values(st.scores).filter(v => typeof v === 'number');
+    const n = vals.length;
+    const total = vals.reduce((s, v) => s + v, 0);
+    return { n, total, avg: n ? Math.round((total / n) * 100) / 100 : null };
   };
 
-  const refreshPreview = () => {
-    // Subtotal per kategori + total keseluruhan (pratinjau langsung)
-    let allEntries = [];
-    byCat.forEach(g => {
-      const entries = [];
-      g.questions.forEach(q => {
-        const el = $('input[data-score="' + q.id + '"]');
-        const v = el && el.value.trim() !== '' && !Number.isNaN(Number(el.value)) ? Number(el.value) : null;
-        entries.push({ score: v, weight: q.weight || 1 });
-        const fillEl = $('[data-fill="' + g.catId + '"]');
-        if (fillEl) fillEl.textContent = entries.filter(x => x.score !== null).length + '/' + g.questions.length;
+  const updateSummary = () => {
+    const p = prog();
+    $('#pen-n').textContent = p.n + '/25';
+    $('#pen-total').textContent = String(p.total);
+    $('#pen-avg').textContent = p.avg != null ? String(p.avg) : '-';
+    $('#pen-final').textContent = p.n === 25 ? String(p.avg) : 'Belum';
+    $('#pen-final-lbl').textContent = p.n === 25
+      ? 'Nilai Akhir (Total ÷ 25)'
+      : 'Nilai Akhir — baru ' + p.n + '/25 dinilai';
+    const bar = $('#pen-progress');
+    if (bar) bar.style.width = Math.round((p.n / 25) * 100) + '%';
+    const fb = $('#pen-final-btn');
+    if (fb) fb.disabled = p.n !== 25 || st.status === 'final';
+    const fs = $('#pen-final-stat');
+    if (fs) {
+      fs.classList.remove('si-blue', 'si-green');
+      fs.classList.add(p.n === 25 ? 'si-green' : 'si-blue');
+    }
+  };
+
+  $$('.score-choices', area).forEach(box => {
+    const qid = box.dataset.q;
+    box.querySelectorAll('.score-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (locked) return;
+        const v = Number(btn.dataset.v);
+        if (st.scores[qid] === v) {
+          delete st.scores[qid];
+        } else {
+          st.scores[qid] = v;
+        }
+        box.querySelectorAll('.score-btn').forEach(b =>
+          b.classList.toggle('selected', Number(b.dataset.v) === st.scores[qid]));
+        const badge = $('#kat-' + qid);
+        const kat = scoreCategory(st.scores[qid]);
+        badge.textContent = typeof st.scores[qid] === 'number'
+          ? st.scores[qid] + (kat ? ' · ' + kat.label : '')
+          : 'Belum dinilai';
+        badge.className = 'badge ' + (typeof st.scores[qid] === 'number' && kat ? kat.cls : 'badge-gray');
+        updateSummary();
       });
-      const sub = iwWeightedAvg(entries);
-      const subEl = $('[data-sub="' + g.catId + '"]');
-      if (subEl) subEl.textContent = sub ? String(sub.value) : '—';
-      allEntries = allEntries.concat(entries);
     });
-    const tot = iwWeightedAvg(allEntries);
-    const totEl = $('#iw-total');
-    if (totEl && !isFinal) totEl.textContent = tot ? String(tot.value) : '—';
-  };
-  $$('#iw-area input[data-score]').forEach(el => el.addEventListener('input', refreshPreview));
-  refreshPreview();
+  });
+  updateSummary();
 
-  const doSave = async (finalize) => {
-    const entries = gather();
-    const filled = entries.filter(e => e.score !== null && !Number.isNaN(e.score));
-    if (!finalize && !filled.length && !$('#iw-notes').value.trim()) {
-      toast('Isi minimal satu nilai atau catatan sebelum menyimpan.', 'error');
-      return;
-    }
-    if (finalize) {
-      const notFilled = entries.length - filled.length;
-      if (notFilled > 0) {
-        toast('Finalisasi menuntut SEMUA pertanyaan bernilai. Masih ada ' + notFilled + ' yang kosong.', 'error');
-        return;
-      }
-      if (!$('#iw-rec').value) { toast('Pilih rekomendasi akhir terlebih dahulu.', 'error'); return; }
-    }
-    const btn = finalize ? $('#iw-finalize') : $('#iw-save-draft');
-    btn.disabled = true;
+  $('#pen-back').addEventListener('click', () => {
+    state.penilaianPid = null;
+    renderView();
+  });
+
+  $('#pen-save').addEventListener('click', async () => {
+    if (locked) return;
     try {
-      if (finalize) {
-        await API.finalizeSession(pid, $('#iw-notes').value.trim(), $('#iw-rec').value);
-        toast('Penilaian DIFINALISASI dan terkunci. Nilai akhir Anda: ' + $('#iw-total').textContent, 'success');
-      } else {
-        await API.saveScoreDraft(pid, entries, $('#iw-notes').value.trim(), $('#iw-rec').value);
-        toast('Simpan sementara berhasil (' + filled.length + ' nilai).', 'success');
-      }
-      openScoreForm(pid);
+      const res = await API.saveAssessment({
+        participant_id: pid,
+        interviewer_id: me.id,
+        scores: st.scores,
+        notes: $('#pen-notes').value.trim(),
+      });
+      toast('Penilaian tersimpan ke database. Progres: ' + res.n + '/25 pertanyaan dinilai' +
+        (res.n ? ' · total sementara ' + res.total : '') + '.', 'success');
+      renderView(); // muat ulang dari database (nilai tersimpan permanen)
     } catch (err) {
       toast(err.message || 'Gagal menyimpan penilaian.', 'error');
-      btn.disabled = false;
     }
-  };
-
-  if (!isFinal) {
-    $('#iw-save-draft').addEventListener('click', () => doSave(false));
-    $('#iw-finalize').addEventListener('click', () => confirmDialog({
-      title: 'Finalisasi Penilaian',
-      message: 'Finalisasi akan <b>MENGUNCI</b> seluruh nilai, catatan, dan rekomendasi Anda untuk pelamar ini. ' +
-        'Setelah final, hanya Superadmin yang dapat membuka kembali (dengan alasan). Lanjutkan?',
-      okLabel: 'Ya, Finalisasi',
-      onOk: () => doSave(true),
-    }));
-  }
-  $('#iw-back').addEventListener('click', () => { window.__iwApplicantId = null; renderView(); });
-  if ($('#iw-back2')) $('#iw-back2').addEventListener('click', () => { window.__iwApplicantId = null; renderView(); });
-}
-
-/* Autosave ringan: form penilaian aktif disimpan sementara otomatis tiap 40
-   detik bila ada perubahan — mencegah nilai hilang saat refresh/tertutup. */
-setInterval(() => {
-  const notes = $('#iw-notes');
-  if (!notes || notes.disabled || document.hidden) return;
-  const form = $('#iw-area');
-  if (!form) return;
-  const entries = [];
-  $$('#iw-area .iw-row').forEach(row => {
-    const qid = row.dataset.qid;
-    const scoreEl = row.querySelector('input[data-score="' + qid + '"]');
-    const noteEl = row.querySelector('input[data-note="' + qid + '"]');
-    entries.push({
-      question_id: qid,
-      score: scoreEl && scoreEl.value.trim() !== '' ? Number(scoreEl.value) : null,
-      note: noteEl ? noteEl.value.trim() : '',
-    });
   });
-  if (!entries.some(e => e.score !== null)) return;
-  const sig = JSON.stringify([entries, notes.value]);
-  if (window.__iwLastSig === sig) return;
-  window.__iwLastSig = sig;
-  API.saveScoreFormAutosave(entries, notes.value).catch(() => {});
-}, 40000);
 
-/* Wrapper autosave — upsert senyap tanpa toast */
-API.saveScoreFormAutosave = function (entries, notes) {
-  const pid = window.__iwApplicantId;
-  if (!pid) return Promise.resolve();
-  return API.saveScoreDraft(pid, entries, notes, $('#iw-rec') ? $('#iw-rec').value : null);
-};
-
-/* ============================== MODE WAWANCARA TERPANDU ==============================
-   Alur mudah menilai langsung dari menu Peserta Tes (dan Penilaian Wawancara):
-   1) PILIH SOAL   — preset "Set Inti" (1 soal terbaik tiap kategori + soal
-                     profesi) atau "Semua Soal Aktif", bebas centang sendiri.
-   2) SESI TERPANDU— satu pertanyaan per layar dengan indikator jawaban; cukup
-                     pilih 1 dari 5 opsi rubrik, nilai ditetapkan otomatis,
-                     tersimpan otomatis (upsert) beberapa detik setelah dipilih.
-   3) RINGKASAN    — subtotal per kategori, nilai akhir (pratinjau), rekomendasi
-                     disarankan otomatis, lalu Simpan Sementara / Finalisasi.
-   Penyimpanan memakai API.saveScoreDraft & API.finalizeSession yang sama dengan
-   form penilaian klasik → tabel, validasi, dan anti-duplikasi identik. */
-
-const GW_STAGES = [
-  { name: 'Tahap 1 · Pembukaan: Integritas & Loyalitas', cats: ['kat-01', 'kat-02'] },
-  { name: 'Tahap 2 · Motivasi, Komunikasi & Bahasa', cats: ['kat-03', 'kat-04', 'kat-05'] },
-  { name: 'Tahap 3 · Kompetensi Profesi & Wawasan', cats: ['kat-06', 'kat-07'] },
-  { name: 'Tahap 4 · Pemecahan Masalah & Kerja Tim', cats: ['kat-08', 'kat-09', 'kat-10'] },
-  { name: 'Tahap 5 · Disiplin, Pelayanan & Kepemimpinan', cats: ['kat-11', 'kat-12', 'kat-13'] },
-  { name: 'Tahap 6 · Kesiapan Penempatan & Etika Profesi', cats: ['kat-14', 'kat-15'] },
-];
-
-let GW = null; // state sesi terpandu aktif
-
-function gwCleanup() {
-  if (!GW) return;
-  if (GW.saveTimer) clearTimeout(GW.saveTimer);
-  if (GW.advTimer) clearTimeout(GW.advTimer);
-  GW = null;
-}
-
-/* Set inti: pertanyaan pertama (urut display_order) tiap kategori + soal
-   khusus profesi pelamar. Mengalir 15-16 soal untuk sesi 30-45 menit. */
-function gwCoreSet(questions, profesi) {
-  const prof = String(profesi || '').trim().toLowerCase();
-  const core = [];
-  ['kat-01','kat-02','kat-03','kat-04','kat-05','kat-06','kat-07','kat-08',
-   'kat-09','kat-10','kat-11','kat-12','kat-13','kat-14','kat-15'].forEach(cid => {
-    const pool = questions.filter(q => q.category_id === cid);
-    if (!pool.length) return;
-    if (cid === 'kat-06') {
-      const sp = pool.filter(q => q.target_professions.some(t =>
-        String(t).trim().toLowerCase() === prof));
-      if (sp.length) core.push(sp[0]);
-    }
-    core.push(pool[0]);
-  });
-  return core;
-}
-
-async function openGuidedInterview(pid) {
-  let data;
-  try {
-    data = await API.getScoringData(pid);
-  } catch (err) {
-    toast(err.message || 'Akses ditolak.', 'error');
-    return;
-  }
-  gwCleanup();
-  const answers = {};           // qid → { score, note }
-  (data.scores || []).forEach(sc => {
-    answers[sc.question_id] = { score: Number(sc.score), note: sc.note || '' };
-  });
-  const answeredQids = Object.keys(answers);
-  const core = gwCoreSet(data.questions, data.applicant.profesi);
-  const coreIds = core.map(q => q.id);
-  // Pra-pilih: set inti ∪ soal yang pernah dinilai (tidak ada kerja hilang)
-  const selected = new Set([...coreIds, ...answeredQids.filter(id =>
-    data.questions.some(q => q.id === id))]);
-  const catById = {};
-  data.questions.forEach(q => { catById[q.id] = q.category_id; });
-  GW = {
-    pid, data, answers, selected, step: 'pilih', idx: 0,
-    notes: (data.session && data.session.notes) || '',
-    rec: (data.session && data.session.recommendation) || '',
-    saveTimer: null, advTimer: null, lastSaved: null, saving: false,
-    order: [], catById,
-  };
-  gwRender();
-}
-
-/* Simpan (draft) seluruh nilai yang ada — dipanggil debounce & saat pindah langkah */
-function gwFlushSave(showStatus) {
-  if (!GW || !GW.pid) return Promise.resolve();
-  const entries = Object.keys(GW.answers).map(qid => ({
-    question_id: qid, score: GW.answers[qid].score, note: GW.answers[qid].note || '',
-  }));
-  if (!entries.length && !GW.notes.trim()) return Promise.resolve();
-  GW.saving = true;
-  gwSaveStatus('saving');
-  return API.saveScoreDraft(GW.pid, entries, GW.notes.trim(), GW.rec || null)
-    .then(() => {
-      GW.saving = false;
-      GW.lastSaved = new Date();
-      if (showStatus) gwSaveStatus('ok');
-      gwSetDirty(false);
-    })
-    .catch(err => {
-      GW.saving = false;
-      if (showStatus) gwSaveStatus('error');
-      toast('Gagal menyimpan: ' + (err.message || 'kesalahan database') +
-        '. Nilai tetap ada di layar; coba simpan lagi.', 'error');
-    });
-}
-
-function gwQueueSave() {
-  if (!GW) return;
-  gwSetDirty(true);
-  if (GW.saveTimer) clearTimeout(GW.saveTimer);
-  GW.saveTimer = setTimeout(() => gwFlushSave(true), 1200);
-}
-
-function gwSetDirty(v) {
-  if (!GW) return;
-  GW.dirty = v;
-  const b = $('#gw-save-draft');
-  if (b) { b.disabled = false; b.innerHTML = icon('clock', 15) + (v ? ' Menyimpan…' : ' Simpan Sementara'); }
-}
-
-function gwSaveStatus(kind) {
-  const el = $('#gw-save-status');
-  if (!el) return;
-  if (kind === 'saving') el.innerHTML = '<span class="gw-dot gw-dot-wait"></span> Menyimpan…';
-  else if (kind === 'ok') el.innerHTML = '<span class="gw-dot gw-dot-ok"></span> Tersimpan ' +
-    GW.lastSaved.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
-  else if (kind === 'error') el.innerHTML = '<span class="gw-dot gw-dot-err"></span> Gagal — ulangi';
-}
-
-function gwStageOf(q) {
-  return GW_STAGES.find(s => s.cats.includes(q.category_id)) || GW_STAGES[0];
-}
-
-/* ---------- LANGKAH 1: PILIH SOAL ---------- */
-function gwRenderPilih() {
-  const a = GW.data.applicant;
-  const qs = GW.data.questions;
-  const isFinal = !!(GW.data.session && GW.data.session.status === 'final');
-  if (isFinal) { GW.step = 'ringkas'; return gwRenderRingkas(); }
-
-  const coreIds = new Set(gwCoreSet(qs, a.profesi).map(q => q.id));
-  const answered = new Set(Object.keys(GW.answers));
-  const stageCards = GW_STAGES.map(s => {
-    const rows = qs.filter(q => s.cats.includes(q.category_id)).map(q =>
-      '<label class="gw-pick-row">' +
-        '<input type="checkbox" data-gwpick="' + q.id + '"' + (GW.selected.has(q.id) ? ' checked' : '') + '>' +
-        '<span class="gw-pick-txt"><span class="gw-pick-cat">' + esc(q.category_name || q.category) + '</span>' +
-        esc(q.text) + '</span>' +
-        (q.target_professions.length ? '<span class="badge badge-blue">' + esc(q.target_professions[0]) + '</span>' : '') +
-        (answered.has(q.id) ? '<span class="badge badge-green">sudah ada nilai</span>' : '') +
-        (coreIds.has(q.id) ? '<span class="badge badge-navy">inti</span>' : '') +
-      '</label>').join('');
-    const n = qs.filter(q => s.cats.includes(q.category_id) && GW.selected.has(q.id)).length;
-    return '<div class="card gw-stage-card"><div class="card-row"><h3 class="gw-stage-name">' +
-      esc(s.name) + '</h3><span class="badge badge-navy" data-stagecount="' + s.cats.join() + '">' +
-      n + ' soal dipilih</span></div>' + rows + '</div>';
-  }).join('');
-
-  $('#content').innerHTML = pageHead('Wawancara Terpandu',
-    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Kembali</button>') +
-    '<div class="banner banner-blue gw-banner-left">' + icon('clipboard', 16) +
-      ' Tiga langkah mudah: <b>1) Pilih soal</b> yang Anda tanyakan → <b>2) pilih satu opsi jawaban</b> per soal ' +
-      '(nilai otomatis, tersimpan otomatis) → <b>3) ringkasan & finalisasi</b>. Penilaian Anda tetap ' +
-      '<b>independen dan rahasia</b>.</div>' +
-    '<div class="card gw-preset-card">' +
-      '<h2 class="card-title">1 · Pilih Soal untuk ' + esc(a.name) + '</h2>' +
-      '<p class="muted small">Soal aktif sesuai profesi pelamar: <b>' + qs.length + '</b>. ' +
-      'Gunakan preset atau centang sendiri; urutan sesi sudah disusun mengalir dari pembukaan ke penutup.</p>' +
-      '<div class="gw-preset-row">' +
-        '<button type="button" class="btn btn-primary btn-sm" id="gw-preset-core">' + icon('check', 14) +
-          ' Set Inti (' + coreIds.size + ' soal) — Direkomendasikan</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" id="gw-preset-all">' + icon('list', 14) +
-          ' Semua Soal Aktif (' + qs.length + ')</button>' +
-        '<span class="badge badge-orange" id="gw-pick-count"></span>' +
-      '</div>' +
-    '</div>' + stageCards +
-    '<div class="card gw-preset-card"><div class="form-foot gw-foot">' +
-      '<button type="button" class="btn btn-outline" id="gw-back2">Kembali ke Daftar</button>' +
-      '<button type="button" class="btn btn-success" id="gw-start">' + icon('clipboard', 16) +
-      ' Mulai Sesi Terpandu</button></div></div>';
-
-  $('#gw-back').addEventListener('click', gwLeave);
-  $('#gw-back2').addEventListener('click', gwLeave);
-  const refreshCount = () => {
-    GW.selected = new Set($$('input[data-gwpick]').filter(i => i.checked).map(i => i.dataset.gwpick));
-    const n = GW.selected.size;
-    $('#gw-pick-count').textContent = n + ' soal dipilih';
-    $$('[data-stagecount]').forEach(el => {
-      const cats = el.dataset.stagecount.split(',');
-      const cnt = qs.filter(q => cats.includes(q.category_id) && GW.selected.has(q.id)).length;
-      el.textContent = cnt + ' soal dipilih';
-    });
-    $('#gw-start').disabled = n === 0;
-  };
-  $$('input[data-gwpick]').forEach(i => i.addEventListener('change', refreshCount));
-  $('#gw-preset-core').addEventListener('click', () => {
-    $$('input[data-gwpick]').forEach(i => { i.checked = coreIds.has(i.dataset.gwpick); });
-    refreshCount();
-    toast('Set inti dipilih: ' + coreIds.size + ' soal mengalir dari pembukaan sampai penutup.', 'info');
-  });
-  $('#gw-preset-all').addEventListener('click', () => {
-    $$('input[data-gwpick]').forEach(i => { i.checked = true; });
-    refreshCount();
-  });
-  refreshCount();
-  $('#gw-start').addEventListener('click', () => {
-    if (!GW.selected.size) { toast('Pilih minimal satu soal.', 'error'); return; }
-    // Urutan sesi = urutan tahapan → urutan kategori → urutan soal (mengalir)
-    GW.order = qs.filter(q => GW.selected.has(q.id)).map(q => q.id);
-    GW.idx = 0;
-    GW.step = 'isi';
-    gwFlushSave(false);
-    gwRender();
-  });
-}
-
-function gwLeave() {
-  const p = GW ? gwFlushSave(true) : Promise.resolve();
-  gwCleanup();
-  p.finally ? p.finally(() => renderView()) : renderView();
-}
-
-/* ---------- LANGKAH 2: SESI TERPANDU (satu soal per layar) ---------- */
-function gwRenderIsi() {
-  const qs = GW.data.questions;
-  const q = qs.find(x => x.id === GW.order[GW.idx]);
-  if (!q) { GW.step = 'ringkas'; return gwRenderRingkas(); }
-  const stage = gwStageOf(q);
-  const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
-    ? q.rubric_options : gwRubricFor(q);
-  const ans = GW.answers[q.id];
-  const answeredN = GW.order.filter(id => GW.answers[id] && GW.answers[id].score != null).length;
-  const pct = Math.round(answeredN / GW.order.length * 100);
-  const dots = GW.order.map((id, i) => {
-    const done = GW.answers[id] && GW.answers[id].score != null;
-    return '<button type="button" class="gw-dot-btn' + (i === GW.idx ? ' cur' : (done ? ' done' : '')) +
-      '" data-gwdot="' + i + '" title="Soal ' + (i + 1) + '">' + (i + 1) + '</button>';
-  }).join('');
-
-  $('#content').innerHTML = pageHead('Wawancara Terpandu — ' + GW.data.applicant.name,
-    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Akhiri Sesi</button>') +
-    '<div class="card gw-run-card">' +
-      '<div class="gw-run-top">' +
-        '<span class="chip">' + esc(stage.name) + '</span>' +
-        '<span class="gw-prog-label">Soal <b>' + (GW.idx + 1) + '</b> dari ' + GW.order.length +
-          ' · terjawab <b>' + answeredN + '</b></span>' +
-        '<span class="gw-savestatus" id="gw-save-status">' + (GW.dirty ? '<span class="gw-dot gw-dot-wait"></span> Menyimpan…' : '') + '</span>' +
-      '</div>' +
-      '<div class="gw-progress"><span style="width:' + pct + '%"></span></div>' +
-      '<div class="gw-dots">' + dots + '</div>' +
-      '<div class="gw-qblock">' +
-        '<p class="gw-qtext">' + esc(q.text) + '</p>' +
-        (q.description ? '<p class="gw-qind">' + icon('list', 14) + ' ' + esc(q.description) + '</p>' : '') +
-      '</div>' +
-      '<p class="gw-choose">Pilih satu opsi yang paling sesuai — nilai langsung ditetapkan sistem:</p>' +
-      '<div class="gw-opts">' + opts.map((o, i) =>
-        '<button type="button" class="gw-opt' + (ans && ans.score === o.score ? ' sel' : '') +
-        '" data-gwopt="' + i + '">' +
-          '<span class="gw-opt-head"><span class="gw-opt-label">' + esc(o.label) + '</span>' +
-          '<span class="gw-opt-score">' + o.score + '</span></span>' +
-          '<span class="gw-opt-desc">' + esc(o.desc) + '</span>' +
-        '</button>').join('') + '</div>' +
-      '<div class="field field-full gw-note-field"><label for="gw-note">Catatan jawaban pelamar (opsional)</label>' +
-        '<input id="gw-note" type="text" maxlength="500" value="' + esc(ans ? (ans.note || '') : '') +
-        '" placeholder="Poin penting jawaban pelamar…"></div>' +
-      '<div class="form-foot gw-foot">' +
-        '<button type="button" class="btn btn-outline" id="gw-prev"' + (GW.idx === 0 ? ' disabled' : '') + '>‹ Sebelumnya</button>' +
-        '<button type="button" class="btn btn-outline" id="gw-skip">Lewati dulu</button>' +
-        (GW.idx === GW.order.length - 1
-          ? '<button type="button" class="btn btn-success" id="gw-tosum">' + icon('chart', 15) + ' Ringkasan & Finalisasi</button>'
-          : '<button type="button" class="btn btn-primary" id="gw-next">Berikutnya ›</button>') +
-      '</div>' +
-    '</div>';
-
-  $('#gw-back').addEventListener('click', gwLeave);
-  const go = (i) => {
-    GW.idx = Math.max(0, Math.min(GW.order.length - 1, i));
-    gwFlushSave(false);
-    gwRender();
-  };
-  $('#gw-prev').addEventListener('click', () => go(GW.idx - 1));
-  const noteEl = $('#gw-note');
-  noteEl.addEventListener('input', () => {
-    const a = GW.answers[q.id] || { score: null, note: '' };
-    a.note = noteEl.value;
-    GW.answers[q.id] = a;
-    gwQueueSave();
-  });
-  $$('.gw-opt').forEach(btn => btn.addEventListener('click', () => {
-    const o = opts[Number(btn.dataset.gwopt)];
-    GW.answers[q.id] = { score: o.score, note: noteEl.value };
-    gwQueueSave();
-    toast('Nilai ' + o.score + ' (' + o.label + ') tercatat — otomatis tersimpan.', 'success');
-    if (GW.advTimer) clearTimeout(GW.advTimer);
-    if (GW.idx < GW.order.length - 1) {
-      GW.advTimer = setTimeout(() => go(GW.idx + 1), 450);
-      const nextBtn = $('#gw-next');
-      if (nextBtn) nextBtn.classList.add('btn-loading');
-    } else {
-      GW.step = 'ringkas';
-      gwRender();
-    }
-  }));
-  $$('.gw-dot-btn').forEach(d => d.addEventListener('click', () => go(Number(d.dataset.gwdot))));
-  const skip = $('#gw-skip');
-  if (skip) skip.addEventListener('click', () => {
-    if (GW.idx < GW.order.length - 1) go(GW.idx + 1);
-    else { GW.step = 'ringkas'; gwRender(); }
-  });
-  const tosum = $('#gw-tosum');
-  if (tosum) tosum.addEventListener('click', () => { GW.step = 'ringkas'; gwFlushSave(false); gwRender(); });
-  const nextBtn = $('#gw-next');
-  if (nextBtn) nextBtn.addEventListener('click', () => go(GW.idx + 1));
-}
-
-/* ---------- LANGKAH 3: RINGKASAN & FINALISASI ---------- */
-function gwRenderRingkas() {
-  const qs = GW.data.questions;
-  const isFinal = !!(GW.data.session && GW.data.session.status === 'final');
-  const cats = [];
-  qs.forEach(q => {
-    if (!GW.selected.has(q.id) && !GW.answers[q.id]) return;
-    let g = cats.find(x => x.id === q.category_id);
-    if (!g) { g = { id: q.category_id, name: q.category_name || q.category, items: [] }; cats.push(g); }
-    g.items.push(q);
-  });
-  const allEntries = [];
-  const catRows = cats.map(g => {
-    const entries = g.items.map(q => ({ score: GW.answers[q.id] ? GW.answers[q.id].score : null, weight: q.weight }));
-    entries.forEach(e => { if (e.score != null) allEntries.push(e); });
-    const sub = iwWeightedAvg(entries);
-    const fill = entries.filter(e => e.score != null).length;
-    return '<div class="gw-sum-row"><span class="gw-sum-cat">' + esc(g.name) + '</span>' +
-      '<span class="muted small">' + fill + '/' + g.items.length + ' soal</span>' +
-      '<b class="gw-sum-val">' + (sub ? sub.value : '—') + '</b></div>';
-  }).join('');
-
-  const tot = iwWeightedAvg(allEntries);
-  const totVal = tot ? tot.value : null;
-  const selectedUnanswered = GW.order.filter(id =>
-    !(GW.answers[id] && GW.answers[id].score != null));
-  const notSelected = qs.filter(q => !GW.selected.has(q.id));
-  const sugRec = totVal == null ? '' : (totVal >= 75 ? 'lulus' : 'tidak_lulus');
-  const recVal = GW.rec || sugRec;
-
-  const missingBlock = selectedUnanswered.length
-    ? '<div class="card gw-miss-card"><h3 class="card-title">Lengkapi Soal yang Belum Dinilai (' +
-      selectedUnanswered.length + ')</h3><p class="muted small">Pilih opsi di bawah langsung dari halaman ini — ' +
-      'nilai tersimpan otomatis.</p>' +
-      selectedUnanswered.map(qid => {
-        const q = qs.find(x => x.id === qid);
-        const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
-          ? q.rubric_options : gwRubricFor(q);
-        return '<div class="gw-miss-item"><p class="gw-miss-q">' + esc(q.text) + '</p>' +
-          '<div class="gw-miss-opts">' + opts.map((o, i) =>
-            '<button type="button" class="gw-miss-opt" data-gwmiss="' + qid + '|' + i + '">' +
-            esc(o.label) + ' · ' + o.score + '</button>').join('') + '</div></div>';
-      }).join('') + '</div>'
-    : '';
-
-  $('#content').innerHTML = pageHead('Ringkasan Penilaian — ' + GW.data.applicant.name,
-    '<button type="button" class="btn btn-outline btn-sm" id="gw-back">' + icon('x', 14) + ' Kembali</button>') +
-    (isFinal
-      ? '<div class="banner banner-green">' + icon('check', 16) + ' Penilaian <b>DIFINALISASI dan TERKUNCI</b>' +
-        (GW.data.session.finalized_at ? ' pada ' + fmtDate(GW.data.session.finalized_at) : '') +
-        '. Koreksi hanya dapat dilakukan Superadmin dengan membuka kembali.</div>'
-      : '') +
-    '<div class="card">' +
-      '<h2 class="card-title">3 · Ringkasan Penilaian</h2>' +
-      '<div class="gw-sum-total"><span>Nilai akhir (bobot rata-rata soal bernilai)</span>' +
-        '<b id="gw-total">' + (totVal != null ? totVal : '—') + '</b></div>' +
-      catRows +
-      ((notSelected.length && !isFinal)
-        ? '<p class="muted small">Catatan: ' + notSelected.length + ' soal aktif tidak Anda pilih dan tidak ikut ' +
-          'dihitung dalam nilai akhir Anda. Pastikan set soal Anda sama dengan pewawancara lain agar nilai ' +
-          'dapat diperbandingkan (disarankan Set Inti).</p>'
-        : '') +
-      (isFinal ? '' : missingBlock) +
-      (isFinal
-        ? '<div class="detail-meta"><p><span>Rekomendasi Anda:</span> <b>' +
-          (GW.data.session.recommendation === 'lulus' ? 'LULUS' : 'TIDAK LULUS') + '</b></p>' +
-          '<p><span>Catatan umum:</span> ' + esc(GW.data.session.notes || '—') + '</p></div>'
-        : '<div class="field field-full"><label for="gw-notes">Catatan / Rekomendasi Umum</label>' +
-          '<textarea id="gw-notes" rows="3" maxlength="2000" ' +
-          'placeholder="Kesimpulan wawancara, kelebihan, kekurangan…">' + esc(GW.notes) + '</textarea></div>' +
-          '<div class="field"><label for="gw-rec">Rekomendasi Akhir <span class="req">*</span></label>' +
-          '<select id="gw-rec">' +
-            '<option value="">— Pilih —</option>' +
-            '<option value="lulus"' + (recVal === 'lulus' ? ' selected' : '') + '>Lulus</option>' +
-            '<option value="tidak_lulus"' + (recVal === 'tidak_lulus' ? ' selected' : '') + '>Tidak Lulus</option>' +
-          '</select>' +
-          (sugRec ? '<p class="hint">Saran sistem berdasarkan nilai akhir ≥ 75: <b>' +
-            (sugRec === 'lulus' ? 'Lulus' : 'Tidak Lulus') + '</b>. Keputusan tetap milik Anda.</p>' : '') +
-          '</div>' +
-          '<div class="form-foot gw-foot">' +
-            '<button type="button" class="btn btn-outline" id="gw-edit">' + icon('edit', 15) + ' Perbaiki Nilai</button>' +
-            '<button type="button" class="btn btn-outline" id="gw-save-draft">' + icon('clock', 15) + ' Simpan Sementara</button>' +
-            '<button type="button" class="btn btn-success" id="gw-finalize">' + icon('check', 15) + ' Finalisasi Penilaian</button>' +
-          '</div>') +
-    '</div>';
-
-  $('#gw-back').addEventListener('click', gwLeave);
-  if (isFinal) return;
-
-  $('#gw-notes').addEventListener('input', e => { GW.notes = e.target.value; gwQueueSave(); });
-  $('#gw-rec').addEventListener('change', e => { GW.rec = e.target.value; gwQueueSave(); });
-  $$('.gw-miss-opt').forEach(btn => btn.addEventListener('click', () => {
-    const parts = btn.dataset.gwmiss.split('|');
-    const qid = parts[0];
-    const q = qs.find(x => x.id === qid);
-    const opts = (q.rubric_options && q.rubric_options.length === GW_BANDS.length)
-      ? q.rubric_options : gwRubricFor(q);
-    const o = opts[Number(parts[1])];
-    GW.answers[qid] = { score: o.score, note: (GW.answers[qid] && GW.answers[qid].note) || '' };
-    if (!GW.order.includes(qid)) GW.order.push(qid);
-    gwQueueSave();
-    toast('Nilai ' + o.score + ' (' + o.label + ') tercatat.', 'success');
-    gwRenderRingkas();
-  }));
-  $('#gw-edit').addEventListener('click', () => { GW.step = 'pilih'; gwRender(); });
-  $('#gw-save-draft').addEventListener('click', async () => {
-    const btn = $('#gw-save-draft');
-    btn.disabled = true;
-    await gwFlushSave(false);
-    toast('Simpan sementara berhasil (' + Object.keys(GW.answers).length + ' nilai). Lanjutkan kapan saja.', 'success');
-    btn.disabled = false;
-    gwSaveStatus('ok');
-  });
-  $('#gw-finalize').addEventListener('click', () => {
-    const miss = GW.order.filter(id => !(GW.answers[id] && GW.answers[id].score != null));
-    if (miss.length) {
-      toast('Masih ada ' + miss.length + ' soal terpilih yang belum bernilai. Lengkapi dulu.', 'error');
+  $('#pen-final-btn').addEventListener('click', async () => {
+    const p = prog();
+    if (p.n !== 25) {
+      toast('Finalisasi ditolak: baru ' + p.n + '/25 pertanyaan dinilai. Nilai seluruh 25 pertanyaan terlebih dahulu.', 'error');
       return;
     }
-    if (!$('#gw-rec').value) { toast('Pilih rekomendasi akhir (Lulus / Tidak Lulus).', 'error'); return; }
-    const extra = notSelected.length
-      ? ' Perhatian: ' + notSelected.length + ' soal aktif tidak dinilai dan tidak ikut dalam nilai akhir Anda.'
-      : '';
-    confirmDialog({
-      title: 'Finalisasi Penilaian',
-      message: 'Finalisasi akan <b>MENGUNCI</b> nilai (' + allEntries.length + ' soal dinilai), catatan, dan ' +
-        'rekomendasi Anda untuk pelamar ini. Setelah final, hanya Superadmin yang dapat membuka kembali.' + extra,
-      okLabel: 'Ya, Finalisasi',
-      onOk: async () => {
-        try {
-          await gwFlushSave(false);
-          const res = await API.finalizeSession(GW.pid, GW.notes.trim(), $('#gw-rec').value);
-          GW.data.session = res.session || { status: 'final', finalized_at: new Date().toISOString(), recommendation: $('#gw-rec').value, notes: GW.notes };
-          toast('Penilaian DIFINALISASI dan terkunci. Nilai akhir Anda: ' + res.total, 'success');
-          gwRenderRingkas();
-        } catch (err) {
-          toast(err.message || 'Gagal finalisasi.', 'error');
-        }
-      },
+    openModal({
+      title: 'Konfirmasi Finalisasi Penilaian',
+      body: '<p class="small">Finalisasi penilaian peserta <b>' + esc(a.peserta.name) + '</b>?' +
+        '<br><br>Rincian: seluruh <b>25/25 pertanyaan dinilai</b> · total nilai <b>' + p.total +
+        '</b> · nilai akhir <b>' + p.avg + '</b> (kategori ' +
+        esc(scoreCategory(Math.round(p.avg) ? p.avg : 0) ? scoreCategory(p.avg).label : '') + ').' +
+        '<br><br>Setelah difinalisasi, penilaian terkunci untuk Pewawancara dan langsung tampil pada peserta. ' +
+        'Koreksi selanjutnya hanya melalui Superadmin dengan pencatatan Audit Log.</p>',
+      footer:
+        '<button type="button" class="btn btn-ghost" id="pf-no">Batal</button>' +
+        '<button type="button" class="btn btn-primary" id="pf-yes">' + icon('check', 15) + ' Ya, Finalisasi</button>',
+    });
+    $('#pf-no').addEventListener('click', closeModal);
+    $('#pf-yes').addEventListener('click', async () => {
+      closeModal();
+      try {
+        const res = await API.finalizeAssessment({ participant_id: pid, interviewer_id: me.id });
+        toast('Penilaian difinalisasi. Nilai akhir: ' + res.avg + ' (total ' + res.total + ').', 'success');
+        renderView();
+      } catch (err) {
+        toast(err.message || 'Finalisasi gagal.', 'error');
+        renderView();
+      }
     });
   });
+
+  const reopen = $('#pen-reopen');
+  if (reopen) {
+    reopen.addEventListener('click', () => {
+      confirmDialog({
+        title: 'Buka Finalisasi (Koreksi)',
+        message: 'Buka finalisasi penilaian <b>' + esc(a.peserta.name) + '</b> atas nama <b>' +
+          esc(me.name) + '</b>? Status kembali menjadi draf sehingga nilai dapat dikoreksi. ' +
+          'Tindakan ini tercatat pada Audit Log.',
+        okLabel: 'Buka Finalisasi',
+        onOk: async () => {
+          try {
+            await API.reopenAssessment(pid, me.id);
+            toast('Finalisasi dibuka. Penilaian dapat dikoreksi.', 'success');
+            renderView();
+          } catch (err) {
+            toast(err.message || 'Gagal membuka finalisasi.', 'error');
+          }
+        },
+      });
+    });
+  }
 }
 
-function gwRender() {
-  if (!GW) return;
-  if (GW.step === 'pilih') return gwRenderPilih();
-  if (GW.step === 'isi') return gwRenderIsi();
-  return gwRenderRingkas();
+/* Detail hasil satu penilaian (Superadmin — Hasil & Rekapitulasi) */
+async function openAssessmentDetail(summ) {
+  const a = await API.getAssessment(summ.participant_id, summ.interviewer_id);
+  const rows = a.questions.map((q, i) => {
+    const v = a.scores[q.id];
+    const kat = scoreCategory(v);
+    return '<tr><td>' + (i + 1) + '</td><td>' + esc(q.text) + '</td>' +
+      '<td class="td-num">' + (typeof v === 'number' ? v : '-') + '</td>' +
+      '<td>' + (kat ? '<span class="badge ' + kat.cls + '">' + esc(kat.label) + '</span>' : '-') + '</td></tr>';
+  }).join('');
+  openModal({
+    title: 'Detail Penilaian — ' + summ.participant_name + ' (oleh ' + summ.interviewer_name + ')',
+    wide: true,
+    body:
+      '<div class="detail-meta">' +
+        '<p><span>Peserta:</span> ' + esc(summ.participant_name) + ' (@' + esc(summ.participant_username) + ')</p>' +
+        '<p><span>Pewawancara:</span> ' + esc(summ.interviewer_name) + '</p>' +
+        '<p><span>Progres:</span> ' + summ.n_dinilai + '/25 pertanyaan dinilai</p>' +
+        '<p><span>Total Nilai:</span> <b>' + summ.total_nilai + '</b> (min 250 · maks 2.500)</p>' +
+        '<p><span>Nilai Akhir:</span> <b>' + (summ.avg_nilai != null ? summ.avg_nilai : '—') + '</b> (rata-rata 25 pertanyaan, skala 10-100)</p>' +
+        '<p><span>Status:</span> ' + (summ.status_penilaian === 'final'
+          ? '<span class="badge badge-green">Final</span>' + (summ.finalized_at ? ' · ' + fmtDate(summ.finalized_at) : '')
+          : '<span class="badge badge-orange">Draft</span>') + '</p>' +
+      '</div>' +
+      '<div class="table-wrap" style="margin-top:14px"><table class="table">' +
+      '<thead><tr><th style="width:44px">No</th><th>Pertanyaan</th><th class="th-num" style="width:80px">Nilai</th><th style="width:120px">Kategori</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' +
+      '<div style="margin-top:14px"><h4 class="card-title">Catatan</h4>' +
+      '<p class="small">' + (summ.notes ? esc(summ.notes) : '<i class="muted">Tidak ada catatan.</i>') + '</p></div>',
+    footer:
+      '<button type="button" class="btn btn-ghost" data-close>Tutup</button>' +
+      '<button type="button" class="btn btn-primary" id="ad-koreksi">' + icon('clipboard', 15) + ' Buka untuk Koreksi</button>',
+  });
+  $('#ad-koreksi').addEventListener('click', () => {
+    closeModal();
+    state.penilaianPid = summ.participant_id;
+    navigate('penilaian');
+  });
 }
 
 /* ==== BAGIAN 4 ==== */
@@ -4367,44 +3403,31 @@ function gwRender() {
 /* ============================== VIEW SUPERADMIN ============================== */
 
 async function adminDashboard(c, title) {
-  const [users, questions, assignments, results, ivStats, rekap] = await Promise.all([
-    API.listUsers(), API.listQuestions(), API.listAssignments(), API.listResults(),
-    API.listInterviewStats(), API.listRekap(),
+  const [users, questions, summaries] = await Promise.all([
+    API.listUsers(), API.listQuestions(), API.listAssessmentSummaries(),
   ]);
   const nPeserta = users.filter(u => u.role === 'peserta').length;
   const nPewa = users.filter(u => u.role === 'pewawancara').length;
   const nAdmin = users.filter(u => u.role === 'superadmin').length;
-  const lulus = results.filter(r => r.status === 'lulus').length;
-  const final = results.filter(r => r.status !== 'menunggu').length;
-  const passRate = final ? Math.round((lulus / final) * 100) + '%' : '-';
+  const nFinal = summaries.filter(s => s.status_penilaian === 'final').length;
+  const nDraft = summaries.filter(s => s.status_penilaian !== 'final').length;
+  const finals = summaries.filter(s => s.status_penilaian === 'final' && s.avg_nilai != null);
+  const avgAll = finals.length
+    ? Math.round((finals.reduce((acc, s) => acc + s.avg_nilai, 0) / finals.length) * 100) / 100
+    : null;
 
-  const recent = results.slice().sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at)).slice(0, 5);
-  const rows = recent.map(r => {
-    const p = users.find(u => u.id === r.participant_id);
-    const w = users.find(u => u.id === r.interviewer_id);
-    return '<tr>' +
-      '<td>' + (p ? esc(p.name) : '<i class="muted">terhapus</i>') + '</td>' +
-      '<td>' + (w ? esc(w.name) : '<i class="muted">terhapus</i>') + '</td>' +
-      '<td class="td-num">' + (r.total != null ? r.total : '—') + '</td>' +
-      '<td>' + statusBadge(r.status) + '</td>' +
-      '<td>' + fmtDate(r.updated_at) + '</td>' +
-    '</tr>';
-  }).join('');
-
-  // Rekap penilaian multi-pewawancara (status pengisian tiap pelamar)
-  const rkWithPanel = rekap.filter(r => r.n_panel > 0);
-  const rkRows = rkWithPanel.slice(0, 6).map(r =>
+  const recent = summaries.slice()
+    .sort((a, b) => new Date(b.last_save || 0) - new Date(a.last_save || 0)).slice(0, 5);
+  const rows = recent.map(r =>
     '<tr>' +
-      '<td><div class="cell-user">' + avatarHTML(r, 30) + '<div>' +
-        '<div class="cu-name">' + esc(r.applicant_name) + '</div>' +
-        '<div class="cu-sub">@' + esc(r.applicant_username) + '</div></div></div></td>' +
-      '<td><span class="chip">' + esc(r.unit_name || '—') + '</span></td>' +
-      '<td class="td-num">' + (r.panel[0] && r.panel[0].session_total != null ? r.panel[0].session_total : '—') + '</td>' +
-      '<td class="td-num">' + (r.panel[1] && r.panel[1].session_total != null ? r.panel[1].session_total : '—') + '</td>' +
-      '<td class="td-num">' + (r.panel[2] && r.panel[2].session_total != null ? r.panel[2].session_total : '—') + '</td>' +
-      '<td class="td-num">' + (r.total != null ? '<b>' + r.total + '</b>' : '—') + '</td>' +
-      '<td class="td-num">' + (r.average != null ? '<b>' + r.average + '</b>' : '—') + '</td>' +
-      '<td>' + rkStatusBadge(r) + '</td>' +
+      '<td>' + esc(r.participant_name) + '</td>' +
+      '<td>' + esc(r.interviewer_name) + '</td>' +
+      '<td class="td-num">' + r.n_dinilai + '/25</td>' +
+      '<td class="td-num">' + (r.avg_nilai != null ? r.avg_nilai : '—') + '</td>' +
+      '<td>' + (r.status_penilaian === 'final'
+        ? '<span class="badge badge-green">Final</span>'
+        : '<span class="badge badge-orange">Draft</span>') + '</td>' +
+      '<td>' + fmtDate(r.last_save) + '</td>' +
     '</tr>').join('');
 
   c.innerHTML = pageHead(title,
@@ -4413,41 +3436,25 @@ async function adminDashboard(c, title) {
       statCard('user', 'si-blue', nPeserta, 'Peserta') +
       statCard('users', 'si-navy', nPewa, 'Pewawancara') +
       statCard('user', 'si-orange', nAdmin, 'Superadmin') +
-      statCard('list', 'si-green', questions.length, 'Bank Pertanyaan') +
-      statCard('clipboard', 'si-navy', results.length, 'Hasil Wawancara') +
-      statCard('chart', 'si-orange', passRate, 'Tingkat Kelulusan') +
+      statCard('list', 'si-green', questions.length + '/25', 'Instrumen Aktif') +
+      statCard('clipboard', 'si-navy', nFinal, 'Penilaian Final') +
+      statCard('chart', 'si-orange', avgAll != null ? avgAll : '-', 'Rata-rata Nilai Akhir (10-100)') +
     '</div>' +
-    '<div class="grid-stats">' +
-      statCard('idcard', 'si-blue', ivStats.n_dijadwalkan, 'Pelamar Dijadwalkan') +
-      statCard('check', 'si-green', ivStats.n_lengkap, '3 Penilaian Lengkap') +
-      statCard('clock', 'si-orange', ivStats.n_belum_lengkap, 'Belum Lengkap') +
-      statCard('users', 'si-navy', ivStats.n_pewawancara_aktif, 'Pewawancara Aktif') +
-    '</div>' +
-    '<div class="card"><div class="card-row"><h2 class="card-title">Status Pengisian &amp; Rekap Nilai Wawancara</h2>' +
-      '<button type="button" class="btn btn-outline btn-sm" id="qa-rekap">' + icon('chart', 14) + ' Buka Rekapitulasi Lengkap</button></div>' +
-      (rkRows
-        ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th>Pelamar</th><th>Unit</th><th class="th-num">P1</th><th class="th-num">P2</th><th class="th-num">P3</th>' +
-          '<th class="th-num">Total</th><th class="th-num">Rata-rata</th><th>Status</th></tr></thead>' +
-          '<tbody>' + rkRows + '</tbody></table></div>'
-        : '<p class="muted small">Belum ada pelamar yang ditugaskan panel pewawancara. ' +
-          'Atur melalui menu <b>Panel Wawancara</b>.</p>') +
-      '<p class="muted small">Total nilai = penjumlahan nilai akhir ketiga pewawancara; rata-rata = total ÷ 3. ' +
-      'Status menjadi Lengkap hanya setelah ketiga pewawancara final.</p>' +
-    '</div>' +
-    '<div class="card"><h2 class="card-title">Hasil Wawancara Terbaru</h2>' +
+    '<div class="card"><h2 class="card-title">Penilaian Terbaru (semua pewawancara)</h2>' +
       '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Peserta</th><th>Pewawancara</th><th class="th-num">Total Nilai</th><th>Status</th><th>Diperbarui</th></tr></thead>' +
-      '<tbody>' + (rows || '<tr><td colspan="5" class="muted">Belum ada hasil wawancara.</td></tr>') + '</tbody>' +
-      '</table></div></div>' +
+      '<thead><tr><th>Peserta</th><th>Pewawancara</th><th class="th-num">Progres</th><th class="th-num">Nilai Akhir</th><th>Status</th><th>Terakhir Disimpan</th></tr></thead>' +
+      '<tbody>' + (rows || '<tr><td colspan="6" class="muted">Belum ada penilaian.</td></tr>') + '</tbody>' +
+      '</table></div>' +
+      (nDraft ? '<p class="hint">' + nDraft + ' penilaian masih berstatus draf.</p>' : '') +
+    '</div>' +
     '<div class="card"><h2 class="card-title">Akses Cepat</h2>' +
-      '<p class="muted small">Gunakan menu di panel kiri untuk mengelola akun pengguna, master kategori &amp; pertanyaan, ' +
-      'panel pewawancara per pelamar, rekapitulasi penilaian (filter, ekspor Excel, cetak PDF), ' +
-      'serta mengunduh data (JSON/CSV). Sebagai Superadmin, Anda memiliki akses penuh terhadap seluruh data.</p>' +
+      '<p class="muted small">Gunakan menu di panel kiri: <b>Penilaian Wawancara</b> (pusat tunggal penilaian &amp; koreksi), ' +
+      '<b>Hasil Wawancara</b> (rekapitulasi &amp; ekspor), <b>Instrumen Wawancara</b> (25 soal baku + rubrik), ' +
+      'pengelolaan pengguna, penugasan unit formasi, distribusi pelamar, profil pelamar, dan ekspor data. ' +
+      'Sebagai Superadmin, Anda memiliki akses penuh terhadap seluruh data.</p>' +
     '</div>';
 
   $('#qa-export').addEventListener('click', () => navigate('export'));
-  $('#qa-rekap').addEventListener('click', () => navigate('rekap'));
 }
 
 /* ---------- Kelola Pengguna ---------- */
@@ -4611,428 +3618,11 @@ async function confirmDeleteUser(id) {
 
 /* ---------- Kelola Pertanyaan ---------- */
 
-/* ============================== KELOLA KATEGORI & PERTANYAAN ==============================
-   Master data dinamis: Superadmin mengelola kategori wawancara dan pertanyaan
-   per kategori (tambah/ubah/hapus/pindah/urutan/profesi/bobot/aktif-nonaktif,
-   termasuk menambah beberapa pertanyaan sekaligus). */
-
-const PROFESI_LIST = ['Dokter', 'Dokter Gigi', 'Perawat', 'Bidan', 'Apoteker',
-  'Teknisi Elektromedis', 'Fisioterapis', 'Penata Anestesi', 'Radiografer',
-  'Tenaga Kesehatan Lain'];
-
-const profTargetLabel = (arr) =>
-  (!arr || !arr.length) ? 'Semua Profesi' : arr.join(', ');
-
 async function adminQuestions(c, title) {
-  if (!window.__qTab) window.__qTab = 'kategori';
-  const tab = window.__qTab;
-  const [cats, questions] = await Promise.all([API.listCategories(), API.listQuestions()]);
-
-  const tabBtn = (id, label, n) =>
-    '<button type="button" class="btn ' + (tab === id ? 'btn-primary' : 'btn-outline') +
-    ' btn-sm" data-qtab="' + id + '">' + label + ' <span class="badge ' +
-    (tab === id ? 'badge-gray' : 'badge-navy') + '">' + n + '</span></button>';
-
-  let body = '';
-  if (tab === 'kategori') body = await adminQuestionsCats(cats);
-  else body = await adminQuestionsList(cats, questions);
-
-  c.innerHTML = pageHead(title,
-      (tab === 'kategori'
-        ? '<button type="button" class="btn btn-primary btn-sm" id="btn-add-cat">' + icon('plus', 15) + ' Tambah Kategori</button>'
-        : '<div class="page-actions">' +
-          '<button type="button" class="btn btn-outline btn-sm" id="btn-bulk-q">' + icon('list', 15) + ' Tambah Banyak</button>' +
-          '<button type="button" class="btn btn-primary btn-sm" id="btn-add-q">' + icon('plus', 15) + ' Tambah Pertanyaan</button>' +
-          '</div>')) +
-    '<div class="toolbar" style="margin-bottom:14px">' +
-      tabBtn('kategori', icon('unit', 14) + ' Kategori Pertanyaan', cats.length) +
-      tabBtn('pertanyaan', icon('list', 14) + ' Pertanyaan', questions.length) +
-    '</div>' + body;
-
-  $$('button[data-qtab]', c).forEach(b =>
-    b.addEventListener('click', () => { window.__qTab = b.dataset.qtab; renderView(); }));
-
-  if (tab === 'kategori') {
-    if ($('#btn-add-cat')) $('#btn-add-cat').addEventListener('click', () => openCategoryModal(null));
-    $$('button[data-cedit]', c).forEach(b =>
-      b.addEventListener('click', () => openCategoryModal(cats.find(x => x.id === b.dataset.cedit))));
-    $$('button[data-ctoggle]', c).forEach(b =>
-      b.addEventListener('click', async () => {
-        const cat = cats.find(x => x.id === b.dataset.ctoggle);
-        try {
-          await API.setCategoryStatus(cat.id, !cat.is_active);
-          toast('Kategori ' + (cat.is_active ? 'dinonaktifkan' : 'diaktifkan') + '.', 'success');
-          renderView();
-        } catch (err) { toast(err.message || 'Gagal.', 'error'); }
-      }));
-    $$('button[data-cdel]', c).forEach(b =>
-      b.addEventListener('click', () => confirmDeleteCategory(cats.find(x => x.id === b.dataset.cdel))));
-    $$('#cat-search', c).forEach(el => el.addEventListener('input', () => renderView()));
-  } else {
-    if ($('#btn-add-q')) $('#btn-add-q').addEventListener('click', () => openQuestionModalW(null));
-    if ($('#btn-bulk-q')) $('#btn-bulk-q').addEventListener('click', () => openQuestionBulkModal());
-    $$('button[data-qedit]', c).forEach(b =>
-      b.addEventListener('click', () => openQuestionModalW(questions.find(x => x.id === b.dataset.qedit))));
-    $$('button[data-qmove]', c).forEach(b =>
-      b.addEventListener('click', () => openMoveQuestionModal(questions.find(x => x.id === b.dataset.qmove), cats)));
-    $$('button[data-qup]', c).forEach(b =>
-      b.addEventListener('click', () => reorderQuestionW(b.dataset.qup, 'up')));
-    $$('button[data-qdown]', c).forEach(b =>
-      b.addEventListener('click', () => reorderQuestionW(b.dataset.qdown, 'down')));
-    $$('button[data-qtoggle]', c).forEach(b =>
-      b.addEventListener('click', async () => {
-        const q = questions.find(x => x.id === b.dataset.qtoggle);
-        try {
-          await API.saveQuestionWawancara({
-            id: q.id, text: q.text, category_id: q.category_id || undefined,
-            description: q.description, weight: q.weight, min_score: q.min_score,
-            max_score: q.max_score, target_professions: q.target_professions,
-            is_active: !q.is_active, display_order: q.display_order,
-          });
-          toast('Pertanyaan ' + (q.is_active ? 'dinonaktifkan — tidak muncul pada penilaian baru.' : 'diaktifkan.'), 'success');
-          renderView();
-        } catch (err) { toast(err.message || 'Gagal.', 'error'); }
-      }));
-    $$('button[data-qdel]', c).forEach(b =>
-      b.addEventListener('click', () => confirmDeleteQuestionW(questions.find(x => x.id === b.dataset.qdel))));
-    $$('#q-search, #q-cat-filter, #q-prof-filter', c).forEach(el => {
-      el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => renderView());
-    });
-  }
+  return instrumenView(c, title,
+    'Instrumen bersifat BAKU dan tidak diubah lewat aplikasi (standardisasi). ' +
+    'Superadmin dapat menilai/mengoreksi melalui menu Penilaian Wawancara.');
 }
-
-/* ---------- Tab Kategori ---------- */
-async function adminQuestionsCats(cats) {
-  const q = ($('#cat-search') ? $('#cat-search').value.trim().toLowerCase() : '');
-  const filtered = cats.filter(x => !q || x.name.toLowerCase().includes(q) || x.code.toLowerCase().includes(q));
-
-  const rows = filtered.map(x =>
-    '<tr>' +
-      '<td><code>' + esc(x.code) + '</code></td>' +
-      '<td><div class="cu-name">' + esc(x.name) + '</div>' +
-        '<div class="cu-sub">' + esc(x.description || '—') + '</div></td>' +
-      '<td class="td-num">' + (x.n_questions || 0) + '</td>' +
-      '<td class="td-num">' + x.display_order + '</td>' +
-      '<td>' + (x.is_active
-        ? '<span class="badge badge-green">Aktif</span>'
-        : '<span class="badge badge-gray">Nonaktif</span>') + '</td>' +
-      '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Aktif/Nonaktif" data-ctoggle="' + x.id + '">' +
-          (x.is_active ? icon('x', 13) : icon('check', 13)) + '</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" data-cedit="' + x.id + '">' + icon('edit', 13) + '</button>' +
-        '<button type="button" class="btn btn-danger btn-sm" data-cdel="' + x.id + '">' + icon('trash', 13) + '</button>' +
-      '</div></td>' +
-    '</tr>').join('');
-
-  return '<div class="card">' +
-      '<div class="toolbar">' +
-        '<div class="search-wrap">' + icon('search', 15) +
-          '<input id="cat-search" class="input search-input" placeholder="Cari kategori / kode..." value="' + esc(q) + '">' +
-        '</div>' +
-        '<span class="badge badge-navy">' + filtered.length + ' kategori</span>' +
-      '</div>' +
-      '<p class="muted small">Kategori aktif (beserta pertanyaannya) otomatis tampil pada form penilaian pewawancara. ' +
-      'Kategori nonaktif disembunyikan dari penilaian baru tanpa menghapus datanya.</p>' +
-      (filtered.length
-        ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th style="width:90px">Kode</th><th>Kategori &amp; Deskripsi</th><th class="th-num" style="width:110px">Pertanyaan</th>' +
-          '<th class="th-num" style="width:90px">Urutan</th><th style="width:110px">Status</th><th style="width:150px">Aksi</th></tr></thead>' +
-          '<tbody>' + rows + '</tbody></table></div>'
-        : emptyState('list', 'Belum ada kategori', 'Tambahkan kategori pertanyaan wawancara terlebih dahulu.')) +
-    '</div>';
-}
-
-/* ---------- Tab Pertanyaan ---------- */
-async function adminQuestionsList(cats, questions) {
-  const q = ($('#q-search') ? $('#q-search').value.trim().toLowerCase() : '');
-  const catF = ($('#q-cat-filter') ? $('#q-cat-filter').value : 'all');
-  const profF = ($('#q-prof-filter') ? $('#q-prof-filter').value : 'all');
-
-  const filtered = questions.filter(x =>
-    (catF === 'all' || x.category_id === catF || (catF === 'legacy' && !x.category_id)) &&
-    (profF === 'all' ||
-      (profF === 'semua' && (!x.target_professions.length)) ||
-      (profF !== 'semua' && x.target_professions.includes(profF))) &&
-    (!q || x.text.toLowerCase().includes(q) || (x.code || '').toLowerCase().includes(q)));
-
-  const catOpts = cats.map(x =>
-    '<option value="' + x.id + '"' + (catF === x.id ? ' selected' : '') + '>' + esc(x.code + ' — ' + x.name) + '</option>').join('');
-
-  const rows = filtered.map((x, i) =>
-    '<tr>' +
-      '<td><code>' + esc(x.code || '—') + '</code>' +
-        (!x.category_id ? '<div><span class="badge badge-gray" title="Pertanyaan lama tanpa kategori master">lama</span></div>' : '') + '</td>' +
-      '<td><div class="cu-name">' + esc(x.text) + '</div>' +
-        (x.description ? '<div class="cu-sub">' + esc(x.description) + '</div>' : '') + '</td>' +
-      '<td><span class="chip">' + esc(x.category) + '</span></td>' +
-      '<td>' + profTargetLabel(x.target_professions) + '</td>' +
-      '<td class="td-num">' + (x.weight || 1) + '</td>' +
-      '<td class="td-num">' + x.min_score + '–' + x.max_score + '</td>' +
-      '<td>' + (x.is_active
-        ? '<span class="badge badge-green">Aktif</span>'
-        : '<span class="badge badge-gray">Nonaktif</span>') + '</td>' +
-      '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Naik" data-qup="' + x.id + '">↑</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Turun" data-qdown="' + x.id + '">↓</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Pindah kategori" data-qmove="' + x.id + '">' + icon('distribusi', 13) + '</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Aktif/Nonaktif" data-qtoggle="' + x.id + '">' +
-          (x.is_active ? icon('x', 13) : icon('check', 13)) + '</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" title="Edit" data-qedit="' + x.id + '">' + icon('edit', 13) + '</button>' +
-        '<button type="button" class="btn btn-danger btn-sm" title="Hapus" data-qdel="' + x.id + '">' + icon('trash', 13) + '</button>' +
-      '</div></td>' +
-    '</tr>').join('');
-
-  return '<div class="card">' +
-      '<div class="toolbar">' +
-        '<div class="search-wrap">' + icon('search', 15) +
-          '<input id="q-search" class="input search-input" placeholder="Cari pertanyaan / kode..." value="' + esc(q) + '">' +
-        '</div>' +
-        '<select id="q-cat-filter" class="input select-filter">' +
-          '<option value="all">Semua Kategori</option>' + catOpts +
-          '<option value="legacy"' + (catF === 'legacy' ? ' selected' : '') + '>Tanpa Kategori (lama)</option>' +
-        '</select>' +
-        '<select id="q-prof-filter" class="input select-filter">' +
-          '<option value="all">Semua Target Profesi</option>' +
-          '<option value="semua"' + (profF === 'semua' ? ' selected' : '') + '>Untuk Semua Profesi</option>' +
-          PROFESI_LIST.map(p => '<option value="' + esc(p) + '"' + (profF === p ? ' selected' : '') + '>' + esc(p) + '</option>').join('') +
-        '</select>' +
-        '<span class="badge badge-navy">' + filtered.length + ' pertanyaan</span>' +
-      '</div>' +
-      '<p class="muted small">Urutan (↑/↓) mengatur tampilan pertanyaan pada form penilaian. Pertanyaan ' +
-      '<b>nonaktif</b> tidak muncul pada penilaian baru. Target profesi "Semua Profesi" berlaku untuk seluruh pelamar.</p>' +
-      (filtered.length
-        ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th style="width:80px">Kode</th><th>Pertanyaan &amp; Indikator</th><th style="width:170px">Kategori</th>' +
-          '<th style="width:160px">Target Profesi</th><th class="th-num" style="width:70px">Bobot</th>' +
-          '<th class="th-num" style="width:90px">Skor</th><th style="width:100px">Status</th><th style="width:250px">Aksi</th></tr></thead>' +
-          '<tbody>' + rows + '</tbody></table></div>'
-        : emptyState('list', 'Tidak ada pertanyaan', 'Tidak ada pertanyaan yang cocok dengan pencarian / filter.')) +
-    '</div>';
-}
-
-async function reorderQuestionW(id, direction) {
-  try {
-    await API.reorderQuestion(id, direction);
-    renderView();
-  } catch (err) { toast(err.message || 'Gagal mengubah urutan.', 'error'); }
-}
-
-/* ---------- Modal kategori ---------- */
-function openCategoryModal(editCat) {
-  openModal({
-    title: editCat ? 'Edit Kategori — ' + editCat.code : 'Tambah Kategori Pertanyaan',
-    body:
-      '<div class="field"><label>Nama Kategori <span class="req">*</span></label>' +
-        '<input id="cf-name" type="text" maxlength="150" value="' + (editCat ? esc(editCat.name) : '') + '" placeholder="mis. Integritas dan Kejujuran">' +
-        '<p class="err" id="cf-err-name"></p></div>' +
-      '<div class="field"><label>Deskripsi / Tujuan Penilaian</label>' +
-        '<textarea id="cf-desc" rows="3" maxlength="500" placeholder="Aspek kompetensi yang dinilai pada kategori ini...">' +
-        (editCat ? esc(editCat.description) : '') + '</textarea></div>' +
-      '<div class="form-grid">' +
-        '<div class="field"><label>Urutan Tampilan</label>' +
-          '<input id="cf-order" type="number" value="' + (editCat ? editCat.display_order : (Date.now() % 100)) + '"></div>' +
-        '<div class="field"><label>Status</label>' +
-          '<select id="cf-active">' +
-            '<option value="true"' + (!editCat || editCat.is_active ? ' selected' : '') + '>Aktif</option>' +
-            '<option value="false"' + (editCat && !editCat.is_active ? ' selected' : '') + '>Nonaktif</option>' +
-          '</select></div>' +
-      '</div>' +
-      (editCat ? '<p class="hint">Kode kategori <code>' + esc(editCat.code) + '</code> tidak dapat diubah.</p>' : ''),
-    footer:
-      '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-      '<button type="button" class="btn btn-primary" id="cf-save">' + icon('check', 16) + ' Simpan</button>',
-  });
-
-  $('#cf-save').addEventListener('click', async () => {
-    const name = $('#cf-name').value.trim();
-    if (name.length < 3) { $('#cf-err-name').textContent = 'Nama kategori minimal 3 karakter.'; return; }
-    try {
-      await API.saveCategory({
-        id: editCat ? editCat.id : undefined,
-        name: name,
-        description: $('#cf-desc').value.trim(),
-        display_order: Number($('#cf-order').value) || 0,
-        is_active: $('#cf-active').value === 'true',
-      });
-      toast(editCat ? 'Kategori diperbarui.' : 'Kategori baru ditambahkan.', 'success');
-      closeModal();
-      renderView();
-    } catch (err) {
-      toast(err.message || 'Gagal menyimpan kategori.', 'error');
-    }
-  });
-}
-
-function confirmDeleteCategory(cat) {
-  if (!cat) return;
-  confirmDialog({
-    title: 'Hapus Kategori',
-    message: 'Yakin menghapus kategori <b>' + esc(cat.name) + '</b> (' + esc(cat.code) + ')?' +
-      (cat.n_questions
-        ? '<br><br>Kategori masih berisi <b>' + cat.n_questions + ' pertanyaan</b> — pindahkan atau hapus pertanyaannya terlebih dahulu.'
-        : ''),
-    okLabel: 'Hapus',
-    onOk: async () => {
-      try {
-        await API.deleteCategory(cat.id);
-        toast('Kategori dihapus.', 'success');
-        renderView();
-      } catch (err) { toast(err.message || 'Gagal menghapus kategori.', 'error'); }
-    },
-  });
-}
-
-/* ---------- Modal pertanyaan (tambah/ubah) ---------- */
-function openQuestionModalW(q) {
-  API.listCategories().then(catList => {
-    const activeCats = catList.filter(x => x.is_active || (q && q.category_id === x.id));
-    if (!activeCats.length) { toast('Tambahkan kategori terlebih dahulu.', 'error'); return; }
-    const profChecks = PROFESI_LIST.map(p =>
-      '<label class="check-inline"><input type="checkbox" data-prof="' + esc(p) + '"' +
-      (q && q.target_professions.includes(p) ? ' checked' : '') + '> ' + esc(p) + '</label>').join('');
-
-    openModal({
-      title: q ? 'Edit Pertanyaan' + (q.code ? ' — ' + q.code : '') : 'Tambah Pertanyaan',
-      wide: true,
-      body:
-        '<div class="field"><label>Kategori <span class="req">*</span></label>' +
-          '<select id="qf-cat">' + activeCats.map(x =>
-            '<option value="' + x.id + '"' + (q && q.category_id === x.id ? ' selected' : '') + '>' +
-            esc(x.code + ' — ' + x.name) + '</option>').join('') + '</select></div>' +
-        '<div class="field"><label>Isi Pertanyaan <span class="req">*</span></label>' +
-          '<textarea id="qf-text" rows="3" placeholder="Tuliskan pertanyaan wawancara...">' + (q ? esc(q.text) : '') + '</textarea>' +
-          '<p class="err" id="qf-err-text"></p></div>' +
-        '<div class="field"><label>Deskripsi / Indikator Jawaban yang Diharapkan</label>' +
-          '<textarea id="qf-desc" rows="2" maxlength="500" placeholder="Indikator jawaban baik, hal yang dicermati pewawancara...">' +
-          (q ? esc(q.description) : '') + '</textarea></div>' +
-        '<div class="form-grid">' +
-          '<div class="field"><label>Bobot Penilaian</label>' +
-            '<input id="qf-weight" type="number" min="0" step="0.5" value="' + (q ? q.weight : 1) + '">' +
-            '<p class="hint">Nilai akhir = Σ(nilai × bobot) ÷ Σ(bobot). Bobot sama pada semua pertanyaan = rata-rata.</p></div>' +
-          '<div class="field"><label>Rentang Skor</label>' +
-            '<div class="range-pair">' +
-            '<input id="qf-min" type="number" value="' + (q ? q.min_score : 0) + '" placeholder="minimal">' +
-            '<span class="muted">–</span>' +
-            '<input id="qf-max" type="number" value="' + (q ? q.max_score : 100) + '" placeholder="maksimal">' +
-            '</div></div>' +
-          '<div class="field"><label>Urutan dalam Kategori</label>' +
-            '<input id="qf-order" type="number" value="' + (q ? q.display_order : '') + '" placeholder="otomatis (akhir)"></div>' +
-          '<div class="field"><label>Status</label>' +
-            '<select id="qf-active">' +
-              '<option value="true"' + (!q || q.is_active ? ' selected' : '') + '>Aktif</option>' +
-              '<option value="false"' + (q && !q.is_active ? ' selected' : '') + '>Nonaktif</option>' +
-            '</select></div>' +
-        '</div>' +
-        '<div class="field"><label>Target Profesi / Formasi</label>' +
-          '<p class="hint">Kosongkan seluruh centang = pertanyaan untuk <b>semua profesi</b>. ' +
-          'Centang profesi tertentu agar pertanyaan hanya tampil untuk pelamar profesi tersebut.</p>' +
-          '<div class="check-wrap">' + profChecks + '</div></div>',
-      footer:
-        '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-        '<button type="button" class="btn btn-primary" id="qf-save">' + icon('check', 16) + ' Simpan</button>',
-    });
-
-    $('#qf-save').addEventListener('click', async () => {
-      const text = $('#qf-text').value.trim();
-      if (text.length < 5) { $('#qf-err-text').textContent = 'Isi pertanyaan minimal 5 karakter.'; return; }
-      const profSel = $$('#modal-root .check-wrap input:checked').map(i => i.dataset.prof);
-      try {
-        await API.saveQuestionWawancara({
-          id: q ? q.id : undefined,
-          category_id: $('#qf-cat').value,
-          text: text,
-          description: $('#qf-desc').value.trim(),
-          weight: Number($('#qf-weight').value) || 0,
-          min_score: Number($('#qf-min').value) || 0,
-          max_score: Number($('#qf-max').value) || 100,
-          display_order: $('#qf-order').value.trim() === '' ? undefined : Number($('#qf-order').value),
-          target_professions: profSel,
-          is_active: $('#qf-active').value === 'true',
-        });
-        toast(q ? 'Pertanyaan diperbarui.' : 'Pertanyaan ditambahkan dan langsung tampil pada penilaian.', 'success');
-        closeModal();
-        renderView();
-      } catch (err) {
-        toast(err.message || 'Gagal menyimpan pertanyaan.', 'error');
-      }
-    });
-  });
-}
-
-/* ---------- Modal pindah kategori ---------- */
-function openMoveQuestionModal(q, cats) {
-  if (!q) return;
-  const opts = cats.filter(x => x.id !== q.category_id).map(x =>
-    '<option value="' + x.id + '">' + esc(x.code + ' — ' + x.name) + '</option>').join('');
-  openModal({
-    title: 'Pindahkan Pertanyaan' + (q.code ? ' — ' + q.code : ''),
-    body:
-      '<p class="muted small">' + esc(q.text.slice(0, 140)) + '</p>' +
-      '<div class="field"><label>Kategori Tujuan</label>' +
-        '<select id="mv-cat">' + opts + '</select>' +
-        '<p class="hint">Pertanyaan ditempatkan pada urutan terakhir kategori tujuan; atur ulang lewat tombol ↑/↓ bila perlu.</p></div>',
-    footer:
-      '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-      '<button type="button" class="btn btn-primary" id="mv-save">' + icon('check', 16) + ' Pindahkan</button>',
-  });
-  $('#mv-save').addEventListener('click', async () => {
-    try {
-      await API.moveQuestionToCategory(q.id, $('#mv-cat').value);
-      toast('Pertanyaan dipindahkan.', 'success');
-      closeModal();
-      renderView();
-    } catch (err) { toast(err.message || 'Gagal memindahkan.', 'error'); }
-  });
-}
-
-/* ---------- Modal tambah banyak pertanyaan ---------- */
-function openQuestionBulkModal() {
-  API.listCategories().then(catList => {
-    const activeCats = catList.filter(x => x.is_active);
-    if (!activeCats.length) { toast('Tambahkan kategori terlebih dahulu.', 'error'); return; }
-    openModal({
-      title: 'Tambah Beberapa Pertanyaan Sekaligus',
-      wide: true,
-      body:
-        '<div class="field"><label>Kategori Tujuan <span class="req">*</span></label>' +
-          '<select id="bk-cat">' + activeCats.map(x =>
-            '<option value="' + x.id + '">' + esc(x.code + ' — ' + x.name) + '</option>').join('') + '</select></div>' +
-        '<div class="field"><label>Daftar Pertanyaan <span class="req">*</span></label>' +
-          '<textarea id="bk-text" rows="10" placeholder="Satu pertanyaan per baris. Setiap baris menjadi satu pertanyaan baru..."></textarea>' +
-          '<p class="hint">Pertanyaan baru otomatis mendapat kode, bobot 1, rentang skor 0–100, target semua profesi, dan berstatus aktif.</p></div>',
-      footer:
-        '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-        '<button type="button" class="btn btn-primary" id="bk-save">' + icon('check', 16) + ' Tambahkan</button>',
-    });
-    $('#bk-save').addEventListener('click', async () => {
-      const texts = $('#bk-text').value.split('\n').map(t => t.trim()).filter(Boolean);
-      if (!texts.length) { toast('Tuliskan minimal satu pertanyaan.', 'error'); return; }
-      try {
-        const created = await API.addQuestionsBulk($('#bk-cat').value, texts);
-        toast(created.length + ' pertanyaan ditambahkan.', 'success');
-        closeModal();
-        renderView();
-      } catch (err) { toast(err.message || 'Gagal menambahkan pertanyaan.', 'error'); }
-    });
-  });
-}
-
-function confirmDeleteQuestionW(q) {
-  if (!q) return;
-  confirmDialog({
-    title: 'Hapus Pertanyaan',
-    message: 'Yakin menghapus pertanyaan <b>' + esc(q.text.slice(0, 120)) + '</b>?' +
-      '<br><br>Nilai yang sudah diisi pewawancara untuk pertanyaan ini juga akan terhapus dari penilaian, ' +
-      'dan total akan dihitung ulang saat pewawancara menyimpan/finalisasi berikutnya.',
-    okLabel: 'Hapus',
-    onOk: async () => {
-      await API.deleteQuestion(q.id);
-      toast('Pertanyaan dihapus.', 'success');
-      renderView();
-    },
-  });
-}
-
 
 /* ============================== PENGATURAN PEWAWANCARA & UNIT FORMASI ============================== */
 
@@ -5043,30 +3633,19 @@ const AUDIT_LABEL = {
   examiner_revoke: 'Mencabut penugasan pewawancara',
   applicant_move: 'Menempatkan / memindahkan pelamar',
   applicant_unassign: 'Melepas penempatan pelamar',
-  assignment_save: 'Menyimpan penugasan soal',
+  assignment_save: 'Menyimpan penugasan soal (lama)',
   examiner_view_applicants: 'Mengakses daftar pelamar',
-  result_save: 'Menyimpan hasil wawancara',
+  assessment_save: 'Menyimpan penilaian wawancara',
+  assessment_correct: 'Mengoreksi penilaian final',
+  assessment_finalize: 'Memfinalisasi penilaian wawancara',
+  assessment_reopen: 'Membuka finalisasi penilaian',
+  applicant_import: 'Impor massal profil pelamar',
+  result_save: 'Menyimpan hasil wawancara (lama)',
   user_create: 'Menambah pengguna',
   profile_create: 'Menambah profil pelamar',
   profile_update: 'Memperbarui profil pelamar',
   profile_delete: 'Menghapus profil pelamar',
   examiner_view_profiles: 'Mengakses profil pelamar',
-  // Penilaian multi-pewawancara & master kategori/pertanyaan
-  category_create: 'Menambah kategori pertanyaan',
-  category_update: 'Memperbarui kategori pertanyaan',
-  category_delete: 'Menghapus kategori pertanyaan',
-  category_status: 'Mengubah status kategori',
-  question_create: 'Menambah pertanyaan wawancara',
-  question_save: 'Memperbarui pertanyaan wawancara',
-  question_bulk: 'Menambah beberapa pertanyaan sekaligus',
-  question_move: 'Memindahkan pertanyaan ke kategori lain',
-  question_reorder: 'Mengatur urutan pertanyaan',
-  panel_save: 'Menetapkan panel pewawancara pelamar',
-  examiner_view_penilaian: 'Mengakses daftar penilaian sendiri',
-  score_draft: 'Menyimpan penilaian sementara',
-  session_finalize: 'Finalisasi penilaian wawancara',
-  session_reopen: 'Membuka kembali penilaian final',
-  result_sync: 'Menetapkan nilai akhir wawancara (rekap panel)',
 };
 
 async function adminExaminers(c, title) {
@@ -5277,10 +3856,12 @@ async function adminDistribusi(c, title) {
       '<td><div class="cell-user">' + avatarHTML(r, 34) + '<div><div class="cu-name">' + esc(r.applicant_name) + '</div>' +
         '<div class="cu-sub">@' + esc(r.applicant_username) + '</div></div></div></td>' +
       '<td>' + (r.unit_name ? '<span class="chip">' + esc(r.unit_name) + '</span>' : '<span class="badge badge-orange">Belum</span>') + '</td>' +
-      '<td>' + wStatusBadge(r.w_status) + '</td>' +
+      '<td>' + (r.n_final > 0
+        ? '<span class="badge badge-green">Final · ' + r.n_final + ' penilai</span>'
+        : r.n_nilai_total > 0
+          ? '<span class="badge badge-orange">' + r.n_nilai_total + ' nilai terisi</span>'
+          : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
       '<td>' + (r.scheduled_at ? fmtDate(r.scheduled_at) : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (r.result_status ? statusBadge(r.result_status) : '<span class="badge badge-gray">Belum dinilai</span>') + '</td>' +
-      '<td class="td-num">' + (r.result_total != null ? r.result_total : '—') + '</td>' +
       '<td><select class="input select-filter sel-unit" data-app="' + r.applicant_id + '">' + unitOpts + '</select></td>' +
     '</tr>';
   }).join('');
@@ -5318,7 +3899,7 @@ async function adminDistribusi(c, title) {
       '</div>' +
       (filtered.length
         ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th style="width:36px"></th><th>Pelamar</th><th>Unit Saat Ini</th><th>Pelaksanaan</th><th>Jadwal</th><th>Status Hasil</th><th class="th-num">Nilai</th><th style="width:240px">Ubah Penempatan</th></tr></thead>' +
+          '<thead><tr><th style="width:36px"></th><th>Pelamar</th><th>Unit Saat Ini</th><th>Penilaian</th><th>Jadwal</th><th style="width:240px">Ubah Penempatan</th></tr></thead>' +
           '<tbody>' + trows + '</tbody></table></div>'
         : emptyState('users', 'Tidak ada pelamar pada filter ini', 'Ubah filter, atau tempatkan pelamar baru dari filter "Belum Ditempatkan".')) +
     '</div>';
@@ -5581,7 +4162,9 @@ async function profilView(c, title) {
       statCard('unit', 'si-navy', unitPairs.length, 'Unit Formasi Terisi');
 
   c.innerHTML = pageHead(title,
-      (isAdmin ? '<button type="button" class="btn btn-primary btn-sm" id="pp-add">' + icon('plus', 15) + ' Tambah Profil</button>' : '')) +
+      (isAdmin ? '<button type="button" class="btn btn-outline btn-sm" id="pp-photo-zip" title="Pasang pasfoto massal dari ZIP bernama nomor registrasi">' + icon('camera', 15) + ' Foto Massal (ZIP)</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" id="pp-bulk" title="Impor ratusan profil pelamar sekaligus dari berkas CSV">' + icon('download', 15) + ' Upload Massal CSV</button>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="pp-add">' + icon('plus', 15) + ' Tambah Profil</button>' : '')) +
     (isAdmin
       ? '<div class="card"><p class="muted small">Kelola biodata lengkap pelamar melalui menu ini. Setiap profil terhubung dengan akun pelamar ' +
         '(data pendaftaran) pada modul wawancara — satu pelamar satu profil tanpa duplikasi. Penempatan unit <b>tidak</b> diatur di sini, ' +
@@ -5624,7 +4207,11 @@ async function profilView(c, title) {
     try { si.setSelectionRange(si.value.length, si.value.length); } catch (e) { /* abaikan */ }
   }
 
-  if (isAdmin) $('#pp-add').addEventListener('click', () => openProfileForm(null));
+  if (isAdmin) {
+    $('#pp-add').addEventListener('click', () => openProfileForm(null));
+    $('#pp-bulk').addEventListener('click', () => openApplicantBulkImport());
+    $('#pp-photo-zip').addEventListener('click', () => openApplicantBulkPhoto());
+  }
   $('#pp-search').addEventListener('input', () => renderView());
   $('#pp-f-prof').addEventListener('change', () => renderView());
   $('#pp-f-formasi').addEventListener('change', () => renderView());
@@ -6055,6 +4642,750 @@ async function openProfileForm(editApplicantId) {
   renderForm();
 }
 
+/* ==========================================================================
+   UPLOAD MASSAL PROFIL PELAMAR DARI CSV + FOTO MASSAL ZIP (khusus Superadmin)
+   - Tombol di halaman Profil Pelamar, berdampingan dengan "Tambah Profil".
+   - Alur CSV: unduh template resmi -> pilih berkas -> pratinjau & validasi
+     (frontend + lapisan API yang membaca keadaan DB terkini) -> pilih
+     kebijakan duplikat -> konfirmasi -> impor (per baris atomik) -> laporan
+     hasil yang dapat diunduh (laporan lengkap, daftar gagal, akun baru).
+   - Alur ZIP: pasfoto dinamai nomor registrasi; kecocokan dibandingkan dengan
+     data profil terkini; berkas tak dikenal tidak pernah dipasangkan ke
+     pelamar lain; foto lama tidak tertimpa tanpa izin + konfirmasi.
+   ========================================================================== */
+const APPLICANT_CSV_HEADERS = [
+  'nomor_registrasi', 'nama_lengkap', 'gelar_depan', 'gelar_belakang', 'nik',
+  'tempat_lahir', 'tanggal_lahir', 'jenis_kelamin', 'agama', 'status_perkawinan',
+  'alamat', 'nomor_hp', 'email',
+  'pendidikan_terakhir', 'institusi_pendidikan', 'program_studi', 'tahun_lulus', 'ipk',
+  'jenis_tenaga', 'profesi', 'jabatan', 'nomor_str', 'masa_berlaku_str',
+  'pengalaman_kerja', 'riwayat_pelatihan', 'kompetensi_keahlian',
+  'kode_formasi', 'nama_formasi', 'unit_penempatan', 'informasi_tambahan'
+];
+const APPLICANT_IMPORT_MAX_ROWS = 1000;
+const APPLICANT_CSV_MAX_MB = 5;
+const APPLICANT_ZIP_MAX_MB = 20;
+
+/* Parser CSV RFC 4180: tanda kutip, koma/newline di dalam kutip, kutip ganda
+   ter-escape. Setiap sel dihasilkan SEBAGAI TEKS sehingga NIK / nomor HP /
+   nomor registrasi dengan angka nol di depan tidak pernah hilang. */
+function csvParseRaw(text) {
+  const s = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let cur = [], cell = '', inQ = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charAt(i);
+    if (inQ) {
+      if (c === '"') {
+        if (i + 1 < s.length && s.charAt(i + 1) === '"') { cell += '"'; i++; }
+        else inQ = false;
+      } else cell += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ',') { cur.push(cell); cell = ''; }
+    else if (c === '\n') { cur.push(cell); cell = ''; rows.push(cur); cur = []; }
+    else if (c === '\r') { /* \r\n ditangani oleh \n */ }
+    else cell += c;
+  }
+  cur.push(cell);
+  rows.push(cur);
+  while (rows.length && rows[rows.length - 1].every(x => String(x).trim() === '')) rows.pop();
+  return rows;
+}
+
+/* Penangkal CSV formula-injection pada LAPORAN yang diunduh: sel yang diawali
+   = + - @ diberi awalan petik satu agar tidak dieksekusi Excel. */
+function csvCellSafe(v) {
+  if (v === null || v === undefined) return '';
+  let s = String(v);
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return s;
+}
+function csvBuild(header, rows) {
+  const f = (v) => {
+    const s = csvCellSafe(v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return '\uFEFF' + header.map(f).join(',') +
+    '\r\n' + rows.map(r => r.map(f).join(',')).join('\r\n') + '\r\n';
+}
+function applicantCsvTemplate() {
+  return csvBuild(APPLICANT_CSV_HEADERS, []);
+}
+
+/* Validasi format satu baris di sisi frontend — cerminan aturan form manual
+   dan lapisan API. Lapisan API tetap memvalidasi ulang (otoritas akhir). */
+function csvRowClientCheck(row) {
+  const g = k => String(row[k] === undefined || row[k] === null ? '' : row[k]).trim();
+  const nama = g('nama_lengkap');
+  if (!nama) return 'Nama lengkap belum diisi.';
+  if (nama.length < 3) return 'Nama minimal 3 karakter.';
+  const nik = g('nik');
+  if (nik && !/^\d{16}$/.test(nik)) return 'NIK tidak valid (harus tepat 16 digit angka).';
+  const email = g('email');
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return 'Email tidak valid.';
+  const hp = g('nomor_hp');
+  if (hp && (hp.match(/\d/g) || []).length < 8) return 'No. HP minimal 8 digit angka.';
+  const dmy = v => /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(new Date(v + 'T00:00:00').getTime());
+  const lahir = g('tanggal_lahir');
+  if (lahir && !dmy(lahir)) return 'Format tanggal lahir salah (gunakan YYYY-MM-DD).';
+  if (lahir && new Date(lahir + 'T00:00:00').getTime() > Date.now()) return 'Tanggal lahir tidak boleh di masa depan.';
+  const lulus = g('tahun_lulus');
+  if (lulus && !/^\d{4}$/.test(lulus)) return 'Tahun lulus harus 4 digit angka.';
+  const ipk = g('ipk');
+  if (ipk && (Number.isNaN(Number(ipk.replace(',', '.'))) || Number(ipk.replace(',', '.')) < 0 || Number(ipk.replace(',', '.')) > 4)) {
+    return 'IPK harus angka 0-4 (mis. 3.75).';
+  }
+  const pick = (v, OPTS, label) => {
+    if (!v) return '';
+    return OPTS.some(o => o.toLowerCase() === v.toLowerCase())
+      ? '' : label + ' "' + v + '" tidak sesuai pilihan (' + OPTS.join(', ') + ').';
+  };
+  let e = pick(g('jenis_kelamin'), JENIS_KELAMIN_OPTS, 'Jenis kelamin') ||
+         pick(g('agama'), AGAMA_OPTS, 'Agama') ||
+         pick(g('status_perkawinan'), STATUS_KAWIN_OPTS, 'Status perkawinan') ||
+         pick(g('pendidikan_terakhir'), PENDIDIKAN_OPTS, 'Pendidikan terakhir') ||
+         pick(g('jenis_tenaga'), JENIS_TENAGA_OPTS, 'Jenis tenaga');
+  return e || null;
+}
+
+/* Pembaca ZIP minimalis (tanpa pustaka eksternal): mem-parse central
+   directory ZIP; metode 0 (disimpan) dan 8 (deflate) didedompresi memakai
+   DecompressionStream bawaan peramban modern. Hanya berkas gambar. */
+async function zipReadImageEntries(buf) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 22 - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('Berkas bukan arsip ZIP yang valid.');
+  const nEntries = dv.getUint16(eocd + 10, true);
+  let ptr = dv.getUint32(eocd + 16, true);
+  const dec = typeof DecompressionStream !== 'undefined'
+    ? new DecompressionStream('deflate-raw') : null;
+  const out = [];
+  for (let n = 0; n < nEntries; n++) {
+    if (ptr + 46 > u8.length || dv.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = dv.getUint16(ptr + 10, true);
+    const compSize = dv.getUint32(ptr + 20, true);
+    const nameLen = dv.getUint16(ptr + 28, true);
+    const extraLen = dv.getUint16(ptr + 30, true);
+    const commLen = dv.getUint16(ptr + 32, true);
+    const localOff = dv.getUint32(ptr + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(ptr + 46, ptr + 46 + nameLen));
+    ptr += 46 + nameLen + extraLen + commLen;
+    if (name.endsWith('/')) continue;
+    if (!/\.(jpe?g|png)$/i.test(name)) continue;
+    if (localOff + 30 > u8.length || dv.getUint32(localOff, true) !== 0x04034b50) continue;
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const comp = u8.subarray(dataStart, dataStart + compSize);
+    let bytes = null;
+    if (method === 0) bytes = comp;
+    else if (method === 8 && dec) {
+      const stream = new Blob([comp]).stream().pipeThrough(dec);
+      bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    out.push({ name: name, bytes: bytes });
+  }
+  return out;
+}
+
+function impStatCard(label, value, cls) {
+  return statCard('users', cls || 'si-blue', String(value), label);
+}
+function impStatusBadge(status, action) {
+  const map = {
+    VALID:    { cls: 'badge-green',  label: 'Valid' },
+    INVALID:  { cls: 'badge-red',    label: 'Tidak Valid' },
+    DUPLIKAT: { cls: 'badge-orange', label: action === 'update' ? 'Duplikat (akan diperbarui)' : 'Duplikat (akan dilewati)' }
+  };
+  const m = map[status] || { cls: 'badge-gray', label: status };
+  return '<span class="badge ' + m.cls + '">' + esc(m.label) + '</span>';
+}
+function impResultBadge(status) {
+  const map = {
+    DITAMBAHKAN: { cls: 'badge-green',  label: 'Ditambahkan' },
+    DIPERBARUI:  { cls: 'badge-blue',   label: 'Diperbarui' },
+    DILEWATI:    { cls: 'badge-orange', label: 'Dilewati (duplikat)' },
+    GAGAL:       { cls: 'badge-red',    label: 'Gagal' }
+  };
+  const m = map[status] || { cls: 'badge-gray', label: status };
+  return '<span class="badge ' + m.cls + '">' + esc(m.label) + '</span>';
+}
+
+/* Wizard impor CSV: langkah 1 (berkas + template + petunjuk). */
+function openApplicantBulkImport() {
+  const st = {
+    step: 1, fileName: '', rows: [], clientErr: {},
+    check: null, policy: 'skip', result: null,
+  };
+
+  const petunjukHTML = (units) =>
+    '<div class="card"><p class="muted small"><b>Petunjuk pengisian CSV</b></p>' +
+    '<ol class="imp-steps">' +
+      '<li>Unduh <b>Template CSV Resmi</b>, isi data mulai baris kedua (jangan mengubah baris header).</li>' +
+      '<li>Kolom wajib hanya <i>nama_lengkap</i>; kolom lain boleh dikosongkan. Jangan menambah/mengubah nama kolom.</li>' +
+      '<li>Format tanggal <b>YYYY-MM-DD</b> (mis. 1995-03-17). Tahun lulus 4 digit, IPK 0-4.</li>' +
+      '<li>NIK (16 digit), nomor HP, dan nomor registrasi tersimpan <b>sebagai teks</b> - angka nol di depan tetap utuh.</li>' +
+      '<li><i>jenis_kelamin</i>, <i>agama</i>, <i>status_perkawinan</i>, <i>pendidikan_terakhir</i>, <i>jenis_tenaga</i> harus sesuai pilihan pada form (huruf besar/kecil bebas).</li>' +
+      '<li><i>unit_penempatan</i> harus sama dengan nama unit formasi pada master unit' +
+        (units && units.length ? ': <b>' + esc(units.join(' ; ')) + '</b>.' : ' (saat ini master unit kosong - kolom boleh dikosongkan).') + '</li>' +
+      '<li>Data baru otomatis dibuatkan akun pelamar (username dari nomor registrasi + sandi sementara yang dilaporkan setelah impor). ' +
+        'Data yang sudah ada dikenali dari <b>NIK</b> (utama) atau <b>nomor registrasi</b>; gelar depan &amp; belakang digabung ke kolom gelar.</li>' +
+      '<li>Maksimal <b>' + APPLICANT_IMPORT_MAX_ROWS + ' baris</b> dan ' + APPLICANT_CSV_MAX_MB + ' MB per berkas.</li>' +
+    '</ol></div>';
+
+  function renderStep1(msg) {
+    st.step = 1;
+    openModal({
+      title: 'Upload Massal Profil Pelamar (CSV)',
+      wide: true,
+      body:
+        petunjukHTML(st.units) +
+        (msg ? '<div class="imp-alert">' + esc(msg) + '</div>' : '') +
+        '<div class="imp-actions">' +
+          '<input type="file" id="imp-file" accept=".csv,text/csv" style="display:none">' +
+          '<button type="button" class="btn btn-primary" id="imp-pick">' + icon('idcard', 15) + ' Pilih Berkas CSV</button>' +
+          '<button type="button" class="btn btn-outline" id="imp-tpl">' + icon('download', 15) + ' Download Template CSV</button>' +
+          '<span id="imp-fname" class="muted small">' + esc(st.fileName ? 'Terpilih: ' + st.fileName : 'Belum ada berkas dipilih') + '</span>' +
+        '</div>' +
+        '<p class="hint">Pratinjau &amp; validasi tampil <b>sebelum</b> ada data disimpan; impor hanya terjadi setelah konfirmasi. ' +
+        'Foto pasfoto diimpor terpisah: lengkapi lewat Edit Profil (Alternatif A) atau gunakan tombol "Foto Massal (ZIP)" (Alternatif B).</p>',
+      footer: '<button type="button" class="btn btn-ghost" id="imp-cancel">Batal</button>',
+    });
+    $('#imp-cancel').addEventListener('click', closeModal);
+    $('#imp-tpl').addEventListener('click', () => {
+      downloadFile('template-impor-profil-pelamar.csv', applicantCsvTemplate(), 'text/csv;charset=utf-8');
+      toast('Template CSV resmi berhasil diunduh.', 'success');
+    });
+    $('#imp-pick').addEventListener('click', () => $('#imp-file').click());
+    $('#imp-file').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (f) handleFile(f);
+    });
+  }
+
+  async function loadUnits() {
+    if (st.units) return;
+    try {
+      const res = await NeonDB.query(
+        'SELECT name FROM ' + DB_SCHEMA + '.units WHERE is_active = TRUE ORDER BY name');
+      st.units = res.rows.map(r => r.name);
+    } catch (e) { st.units = []; }
+  }
+
+  async function handleFile(f) {
+    if (!/\.csv$/i.test(f.name) && f.type !== 'text/csv') {
+      renderStep1('Berkas ditolak: hanya berkas .csv yang diterima.');
+      return;
+    }
+    if (f.size > APPLICANT_CSV_MAX_MB * 1024 * 1024) {
+      renderStep1('Berkas ditolak: ukuran maksimal ' + APPLICANT_CSV_MAX_MB + ' MB.');
+      return;
+    }
+    let text = '';
+    try { text = await f.text(); }
+    catch (e) { renderStep1('Berkas tidak dapat dibaca. Coba lagi.'); return; }
+
+    const parsed = csvParseRaw(text);
+    if (!parsed.length) { renderStep1('Berkas CSV kosong.'); return; }
+
+    // Header harus sama persis dengan template (urutan bebas).
+    const head = parsed[0].map(h => h.trim().toLowerCase());
+    const missing = APPLICANT_CSV_HEADERS.filter(h => head.indexOf(h) === -1);
+    const unknown = head.filter(h => h && APPLICANT_CSV_HEADERS.indexOf(h) === -1);
+    if (missing.length || unknown.length) {
+      renderStep1('Header CSV tidak sesuai template resmi.' +
+        (missing.length ? ' Kolom kurang: ' + missing.join(', ') + '.' : '') +
+        (unknown.length ? ' Kolom tidak dikenal: ' + unknown.join(', ') + '.' : '') +
+        ' Unduh ulang template, salin data Anda ke dalamnya, lalu unggah kembali.');
+      return;
+    }
+    const rows = [];
+    for (let i = 1; i < parsed.length; i++) {
+      const cells = parsed[i];
+      if (cells.every(c => String(c).trim() === '')) continue;
+      const row = {};
+      APPLICANT_CSV_HEADERS.forEach(h => {
+        row[h] = head.indexOf(h) > -1 ? String(cells[head.indexOf(h)] || '').trim() : '';
+      });
+      rows.push({ line_no: i + 1, row: row });
+    }
+    if (!rows.length) { renderStep1('Tidak ada baris data di dalam berkas (hanya header).'); return; }
+    if (rows.length > APPLICANT_IMPORT_MAX_ROWS) {
+      renderStep1('Berkas berisi ' + rows.length + ' baris data - melebihi batas ' + APPLICANT_IMPORT_MAX_ROWS + ' baris per impor. Pecah menjadi beberapa berkas.');
+      return;
+    }
+    const badLen = [];
+    for (let i = 1; i < parsed.length; i++) {
+      if (parsed[i].length > head.length) badLen.push(i + 1);
+    }
+    st.fileName = f.name;
+    st.rows = rows;
+    st.clientErr = {};
+    // Validasi format di frontend (aturan sama dengan lapisan API).
+    for (const r of rows) {
+      const msg = csvRowClientCheck(r.row);
+      if (msg) st.clientErr[r.line_no] = msg;
+    }
+    renderStep2(badLen.length
+      ? 'Perhatian: ' + badLen.length + ' baris memiliki jumlah kolom melebihi header (baris ' +
+        badLen.slice(0, 8).join(', ') + (badLen.length > 8 ? '...' : '') + ') dan akan ditandai tidak valid.'
+      : '');
+  }
+
+  function renderStep2(checkMsg) {
+    st.step = 2;
+    openModal({
+      title: 'Pratinjau & Validasi Impor - ' + st.rows.length + ' baris',
+      wide: true,
+      body: '<div id="imp-check-body">' + emptyState('clipboard', 'Memeriksa data', 'Validasi berkas dan kecocokan data dijalankan...') + '</div>',
+      footer:
+        '<button type="button" class="btn btn-ghost" id="imp-back">Kembali</button>' +
+        '<button type="button" class="btn btn-primary" id="imp-go" disabled>' + icon('check', 15) + ' Impor Data</button>',
+    });
+    $('#imp-back').addEventListener('click', () => renderStep1());
+    $('#imp-go').addEventListener('click', doImport);
+    runCheck(checkMsg);
+  }
+
+  async function runCheck(serverMsg) {
+    const box = $('#imp-check-body');
+    try {
+      st.check = await API.applicantImportCheck(st.rows, st.policy);
+      renderCheckResult(serverMsg);
+    } catch (err) {
+      box.innerHTML = '<div class="imp-alert">' + esc(err.message || 'Pemeriksaan gagal.') + '</div>' +
+        '<div class="imp-actions"><button type="button" class="btn btn-outline" id="imp-recheck">Coba Periksa Ulang</button></div>';
+      $('#imp-recheck').addEventListener('click', () => { box.innerHTML = ''; runCheck(); });
+    }
+  }
+
+  function renderCheckResult(serverMsg) {
+    const box = $('#imp-check-body');
+    if (!box || st.step !== 2) return;
+    // Gabungkan validasi frontend + API (API sebagai otoritas akhir); ringkasan
+    // dihitung dari hasil gabungan agar selalu cocok dengan tabel di layar.
+    const drows = (st.check.rows || []).map(r => {
+      const ce = st.clientErr[r.line_no];
+      if (ce && r.status === 'VALID') {
+        return Object.assign({}, r, { status: 'INVALID', action: 'invalid', reason: ce });
+      }
+      return r;
+    });
+    const cnt = { total: drows.length, insert: 0, update: 0, skip: 0, invalid: 0 };
+    drows.forEach(r => {
+      if (r.status === 'VALID') cnt.insert++;
+      else if (r.status === 'INVALID') cnt.invalid++;
+      else if (r.action === 'update') cnt.update++;
+      else cnt.skip++;
+    });
+    const actionable = cnt.insert + cnt.update;
+    const shown = drows.slice(0, 50);
+    const tbl = '<div class="table-wrap imp-preview"><table class="table"><thead><tr>' +
+      '<th>Baris</th><th>Status</th><th>Nama Lengkap</th><th>NIK</th><th>No. Registrasi</th><th>Keterangan</th>' +
+      '</tr></thead><tbody>' +
+      shown.map(r =>
+        '<tr' + (r.status === 'INVALID' || r.status === 'GAGAL' ? ' class="imp-bad"' : '') + '>' +
+        '<td>' + r.line_no + '</td>' +
+        '<td>' + impStatusBadge(r.status, r.action) + '</td>' +
+        '<td>' + esc(r.full_name || '-') + '</td>' +
+        '<td>' + esc(r.nik || '-') + '</td>' +
+        '<td>' + esc(r.no_registrasi || '-') + '</td>' +
+        '<td class="imp-reason">' + esc(r.reason || (r.status === 'VALID' ? 'Siap diimpor.' : '-')) + '</td>' +
+        '</tr>').join('') +
+      '</tbody></table></div>' +
+      (drows.length > shown.length
+        ? '<p class="hint">Menampilkan 50 dari ' + drows.length + ' baris. Laporan lengkap tersedia setelah impor.</p>' : '');
+
+    box.innerHTML =
+      (serverMsg ? '<div class="imp-alert">' + esc(serverMsg) + '</div>' : '') +
+      '<div class="grid-stats">' +
+        impStatCard('Total Data', cnt.total, 'si-blue') +
+        impStatCard('Valid / Siap Impor', cnt.insert, 'si-green') +
+        impStatCard('Duplikat', cnt.skip, 'si-orange') +
+        impStatCard('Tidak Valid', cnt.invalid, 'si-red') +
+        (cnt.update ? impStatCard('Duplikat Akan Diperbarui', cnt.update, 'si-navy') : '') +
+      '</div>' +
+      '<div class="field"><label>Kebijakan Data Duplikat</label>' +
+        '<select id="imp-policy" class="input select-filter">' +
+          '<option value="skip"' + (st.policy === 'skip' ? ' selected' : '') + '>Lewati data duplikat (data lama tidak diubah)</option>' +
+          '<option value="update"' + (st.policy === 'update' ? ' selected' : '') + '>Perbarui data yang sudah ada (foto tidak disentuh)</option>' +
+        '</select>' +
+        '<p class="hint">Data sudah ada dikenali dari NIK (utama) atau nomor registrasi. Duplikat di dalam berkas selalu dilewati. ' +
+        'Baris tidak valid tidak diimpor dan dilaporkan per baris.</p>' +
+      '</div>' +
+      tbl;
+
+    $('#imp-policy').addEventListener('change', (e) => {
+      st.policy = e.target.value;
+      box.innerHTML = '';
+      runCheck();
+    });
+    const go = $('#imp-go');
+    if (go) {
+      go.disabled = actionable === 0;
+      go.innerHTML = icon('check', 15) + ' Impor ' + actionable + ' Data Baru/Perubahan';
+    }
+  }
+
+  async function doImport() {
+    if (!st.check || st.check.policy !== st.policy) return; // pemeriksaan ulang masih berjalan
+    const cnt = { insert: 0, update: 0, skip: 0, invalid: 0 };
+    (st.check.rows || []).forEach(r => {
+      const ce = st.clientErr[r.line_no];
+      if (ce && r.status === 'VALID') { cnt.invalid++; return; }
+      if (r.status === 'VALID') cnt.insert++;
+      else if (r.status === 'INVALID') cnt.invalid++;
+      else if (r.action === 'update') cnt.update++;
+      else cnt.skip++;
+    });
+    const go = $('#imp-go');
+    const okBtn = go;
+    okBtn.disabled = true;
+    okBtn.innerHTML = icon('clock', 15) + ' Mengimpor...';
+    openModal({
+      title: 'Konfirmasi Impor Data',
+      body: '<p class="small">Impor <b>' + (cnt.insert + cnt.update) + ' data</b> (' + cnt.insert + ' baru, ' + cnt.update +
+        ' diperbarui, ' + cnt.skip + ' duplikat dilewati, ' + cnt.invalid + ' tidak valid) ke database?' +
+        '<br><br>Data baru otomatis dibuatkan akun pelamar dengan sandi sementara (dilaporkan setelah impor). ' +
+        'Data yang sudah ada tidak ditimpa kecuali kebijakan "Perbarui" dipilih. Impor tercatat pada Audit Log.</p>',
+      footer:
+        '<button type="button" class="btn btn-ghost" id="imp-no">Batal</button>' +
+        '<button type="button" class="btn btn-primary" id="imp-yes">' + icon('check', 15) + ' Ya, Impor Sekarang</button>',
+    });
+    $('#imp-no').addEventListener('click', () => {
+      closeModal();
+      renderStep2();
+    });
+    $('#imp-yes').addEventListener('click', async () => {
+      closeModal();
+      openModal({
+        title: 'Mengimpor Data...', body: emptyState('clock', 'Memproses', st.rows.length + ' baris sedang diimpor satu per satu...'),
+        footer: '<button type="button" class="btn btn-ghost" id="imp-hide">Sembunyikan</button>',
+      });
+      $('#imp-hide').addEventListener('click', () => { closeModal(); renderView(); });
+      try {
+        st.result = await API.applicantImport(st.rows, st.policy);
+        renderResult();
+      } catch (err) {
+        closeModal();
+        toast(err.message || 'Impor gagal.', 'error');
+        renderStep2();
+      }
+    });
+  }
+
+  function renderResult() {
+    const r = st.result;
+    const s = r.summary;
+    const rows = r.rows || [];
+    const failRows = rows.filter(x => x.status === 'GAGAL');
+    const shown = rows.slice(0, 80);
+    st.step = 4;
+    openModal({
+      title: 'Laporan Hasil Impor Profil Pelamar',
+      wide: true,
+      body:
+        '<div class="imp-alert imp-ok">Impor selesai pada ' + esc(r.imported_at) + ' oleh ' + esc(state.user ? state.user.name : '') +
+        '. Data langsung muncul pada daftar kartu Profil Pelamar dan tetap tersimpan setelah halaman direfresh.</div>' +
+        '<div class="grid-stats">' +
+          impStatCard('Total Baris CSV', s.total, 'si-blue') +
+          impStatCard('Berhasil Ditambahkan', s.inserted, 'si-green') +
+          impStatCard('Berhasil Diperbarui', s.updated, 'si-navy') +
+          impStatCard('Dilewati (Duplikat)', s.skipped, 'si-orange') +
+          impStatCard('Gagal Diimpor', s.failed, 'si-red') +
+        '</div>' +
+        '<div class="table-wrap imp-preview"><table class="table"><thead><tr>' +
+          '<th>Baris</th><th>Hasil</th><th>Nama Lengkap</th><th>Akun Baru</th><th>Keterangan</th>' +
+        '</tr></thead><tbody>' +
+        shown.map(x =>
+          '<tr' + (x.status === 'GAGAL' ? ' class="imp-bad"' : '') + '>' +
+          '<td>' + x.line_no + '</td>' +
+          '<td>' + impResultBadge(x.status) + '</td>' +
+          '<td>' + esc(x.full_name || '-') + '</td>' +
+          '<td>' + esc(x.username || '-') + '</td>' +
+          '<td class="imp-reason">' + esc(x.reason || '-') + '</td>' +
+          '</tr>').join('') +
+        '</tbody></table></div>' +
+        (rows.length > shown.length ? '<p class="hint">Menampilkan 80 dari ' + rows.length + ' baris - unduh laporan untuk daftar lengkap.</p>' : ''),
+      footer:
+        '<button type="button" class="btn btn-ghost" id="imp-done">Kembali ke Profil Pelamar</button>' +
+        (failRows.length ? '<button type="button" class="btn btn-outline" id="imp-dl-fail">' + icon('download', 15) + ' Download Daftar Data Gagal</button>' : '') +
+        (r.accounts && r.accounts.length ? '<button type="button" class="btn btn-outline" id="imp-dl-acc">' + icon('download', 15) + ' Download Akun Baru</button>' : '') +
+        '<button type="button" class="btn btn-primary" id="imp-dl-report">' + icon('download', 15) + ' Download Laporan Hasil Impor</button>',
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    $('#imp-done').addEventListener('click', () => { closeModal(); renderView(); });
+    $('#imp-dl-report').addEventListener('click', () => {
+      const csv = csvBuild(
+        ['baris_csv', 'hasil', 'nama_lengkap', 'nik', 'nomor_registrasi', 'akun_baru', 'keterangan'],
+        rows.map(x => [x.line_no, {
+          DITAMBAHKAN: 'Ditambahkan', DIPERBARUI: 'Diperbarui', DILEWATI: 'Dilewati (duplikat)', GAGAL: 'Gagal',
+        }[x.status] || x.status, x.full_name || '', x.nik || '', x.no_registrasi || '', x.username || '', x.reason || '']));
+      downloadFile('laporan-impor-profil-pelamar-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
+    });
+    const dlF = $('#imp-dl-fail');
+    if (dlF) dlF.addEventListener('click', () => {
+      const csv = csvBuild(
+        ['baris_csv', 'nama_lengkap', 'nik', 'nomor_registrasi', 'alasan_gagal'],
+        failRows.map(x => [x.line_no, x.full_name || '', x.nik || '', x.no_registrasi || '', x.reason || '']));
+      downloadFile('daftar-gagal-impor-profil-pelamar-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
+    });
+    const dlA = $('#imp-dl-acc');
+    if (dlA) dlA.addEventListener('click', () => {
+      const csv = csvBuild(
+        ['username', 'password_sementara', 'nama_lengkap', 'nomor_registrasi'],
+        (r.accounts || []).map(a => [a.username, a.password, a.full_name, a.no_registrasi]));
+      downloadFile('akun-baru-impor-profil-pelamar-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
+    });
+  }
+
+  // Muat daftar master unit untuk petunjuk (read-only; gagal = petunjuk tanpa daftar).
+  loadUnits().then(() => { if (st.step === 1) renderStep1(); });
+  renderStep1();
+}
+
+/* Wizard foto massal via ZIP (Alternatif B): nama berkas = nomor registrasi.
+   Kecocokan dibandingkan dengan data profil terkini (Superadmin); berkas tak
+   dikenal tidak pernah dipasangkan ke pelamar lain; foto lama tidak tertimpa
+   kecuali Superadmin mencentang izin ganti lalu mengonfirmasi. */
+function openApplicantBulkPhoto() {
+  const st = { step: 1, zipName: '', entries: [], profiles: null, overwrite: false, results: null };
+
+  function renderStep1(msg) {
+    st.step = 1;
+    openModal({
+      title: 'Foto Massal Profil Pelamar (ZIP)',
+      body:
+        '<div class="card"><p class="muted small"><b>Petunjuk foto massal</b></p>' +
+        '<ol class="imp-steps">' +
+          '<li>Kumpulkan pasfoto ke dalam <b>satu berkas ZIP</b> (maksimal ' + APPLICANT_ZIP_MAX_MB + ' MB; JPG/JPEG/PNG, maksimal 2 MB per foto).</li>' +
+          '<li>Nama setiap berkas foto <b>harus sama dengan nomor registrasi</b> profil pelamar, mis. <i>REG-2026-0001.jpg</i>.</li>' +
+          '<li>Sistem mencocokkan berkas dengan profil berdasarkan nomor registrasi. Berkas yang tidak menemukan profilnya <b>tidak akan dipasangkan</b> ke pelamar lain dan dilaporkan.</li>' +
+          '<li>Foto otomatis dipotong rasio 4×6 cm (sama dengan unggah manual). Foto lama TIDAK diganti kecuali Anda mencentang izin ganti lalu mengonfirmasi.</li>' +
+        '</ol></div>' +
+        (msg ? '<div class="imp-alert">' + esc(msg) + '</div>' : '') +
+        '<div class="imp-actions">' +
+          '<input type="file" id="zimp-file" accept=".zip,application/zip" style="display:none">' +
+          '<button type="button" class="btn btn-primary" id="zimp-pick">' + icon('camera', 15) + ' Pilih Berkas ZIP</button>' +
+          '<span id="zimp-fname" class="muted small">' + esc(st.zipName ? 'Terpilih: ' + st.zipName : 'Belum ada berkas dipilih') + '</span>' +
+        '</div>',
+      footer: '<button type="button" class="btn btn-ghost" id="zimp-cancel">Batal</button>',
+    });
+    $('#zimp-cancel').addEventListener('click', closeModal);
+    $('#zimp-pick').addEventListener('click', () => $('#zimp-file').click());
+    $('#zimp-file').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (f) handleZip(f);
+    });
+  }
+
+  async function handleZip(f) {
+    if (!/\.zip$/i.test(f.name) && f.type !== 'application/zip') {
+      renderStep1('Berkas ditolak: hanya berkas .zip yang diterima.');
+      return;
+    }
+    if (f.size > APPLICANT_ZIP_MAX_MB * 1024 * 1024) {
+      renderStep1('Berkas ditolak: ukuran maksimal ' + APPLICANT_ZIP_MAX_MB + ' MB.');
+      return;
+    }
+    openModal({
+      title: 'Foto Massal Profil Pelamar (ZIP)',
+      body: emptyState('clock', 'Memproses', 'Membaca arsip dan mencocokkan nomor registrasi...'),
+      footer: '',
+    });
+    let profiles;
+    try {
+      profiles = await API.listApplicantProfiles(); // keadaan profil terkini (Superadmin)
+    } catch (err) {
+      renderStep1(err.message || 'Gagal memuat data profil.');
+      return;
+    }
+    st.profiles = profiles;
+    let entries;
+    try {
+      entries = await zipReadImageEntries(await f.arrayBuffer());
+    } catch (err) {
+      renderStep1('ZIP gagal dibaca: ' + (err.message || 'format tidak didukung') +
+        '. Gunakan peramban versi terbaru (Chrome/Edge/Firefox).');
+      return;
+    }
+    if (!entries.length) {
+      renderStep1('Tidak ada berkas foto (JPG/JPEG/PNG) di dalam ZIP.');
+      return;
+    }
+    const unsupported = entries.filter(x => !x.bytes).length;
+    entries = entries.filter(x => x.bytes);
+    if (!entries.length) {
+      renderStep1('Seluruh berkas di ZIP memakai metode kompresi yang tidak didukung peramban. Kompres ulang ZIP (standar) lalu coba lagi.');
+      return;
+    }
+    // Pencocokan: nama berkas (tanpa ekstensi) = nomor registrasi profil.
+    const byReg = new Map();
+    profiles.forEach(p => {
+      const reg = (p.no_registrasi || '').trim();
+      if (reg && !byReg.has(reg.toLowerCase())) byReg.set(reg.toLowerCase(), p);
+    });
+    const seen = new Set();
+    st.entries = entries.map(x => {
+      const reg = x.name.replace(/\/.*\//, '').replace(/\.[^.]+$/, '').trim();
+      const dupFile = seen.has(reg.toLowerCase());
+      seen.add(reg.toLowerCase());
+      return { name: x.name, bytes: x.bytes, reg: reg, dupFile: dupFile,
+        profile: byReg.get(reg.toLowerCase()) || null };
+    });
+    st.zipName = f.name;
+    if (unsupported) toast(unsupported + ' berkas dilewati (metode kompresi tidak didukung).', 'info');
+    renderStep2();
+  }
+
+  function renderStep2() {
+    st.step = 2;
+    const matched = st.entries.filter(x => x.profile && !x.dupFile);
+    const withPhoto = matched.filter(x => x.profile.photo);
+    const unmatched = st.entries.filter(x => !x.profile || x.dupFile);
+    st.overwrite = false;
+    const eligible = () => st.overwrite ? matched.length : matched.length - withPhoto.length;
+
+    const mTbl = matched.length
+      ? '<div class="table-wrap imp-preview"><table class="table"><thead><tr>' +
+        '<th>Berkas Foto</th><th>Dicocokkan Ke</th><th>Status Foto Lama</th>' +
+        '</tr></thead><tbody>' +
+        matched.map(x =>
+          '<tr><td>' + esc(x.name.replace(/\/.*\//, '')) + '</td>' +
+          '<td>' + esc(x.profile.full_name || x.profile.applicant_name || '-') + '</td>' +
+          '<td>' + (x.profile.photo
+            ? '<span class="badge badge-orange">Sudah ada' + (st.overwrite ? ' - akan diganti' : ' - dilewati') + '</span>'
+            : '<span class="badge badge-gray">Belum ada foto</span>') + '</td></tr>').join('') +
+        '</tbody></table></div>'
+      : '';
+    const uTbl = unmatched.length
+      ? '<div class="table-wrap imp-preview"><table class="table"><thead><tr>' +
+        '<th>Berkas Foto</th><th>Alasan Tidak Dicocokkan</th>' +
+        '</tr></thead><tbody>' +
+        unmatched.map(x =>
+          '<tr class="imp-bad"><td>' + esc(x.name) + '</td><td>' +
+          esc(x.dupFile
+            ? 'Duplikat: nomor registrasi sama dengan berkas lain di ZIP.'
+            : 'Nomor registrasi "' + x.reg + '" tidak ditemukan pada data profil pelamar.') +
+          '</td></tr>').join('') +
+        '</tbody></table></div>'
+      : '';
+
+    openModal({
+      title: 'Pencocokan Foto Massal - ' + matched.length + ' cocok, ' + unmatched.length + ' tidak cocok',
+      wide: true,
+      body:
+        '<div class="grid-stats">' +
+          impStatCard('Berkas Foto di ZIP', st.entries.length, 'si-blue') +
+          impStatCard('Cocok dengan Profil', matched.length, 'si-green') +
+          impStatCard('Sudah Punya Foto', withPhoto.length, 'si-orange') +
+          impStatCard('Tidak Cocok', unmatched.length, unmatched.length ? 'si-red' : 'si-blue') +
+        '</div>' +
+        '<p class="hint">Berkas yang cocok akan diunggah sebagai foto profil (dipotong rasio 4×6 otomatis). Foto lama ' +
+        (withPhoto.length ? 'akan <b>dilewati</b> kecuali Anda mengizinkan di bawah.' : 'tidak ada.') + '</p>' +
+        (withPhoto.length
+          ? '<div class="field"><label class="imp-check"><input type="checkbox" id="zimp-overwrite"> ' +
+            'Izinkan mengganti ' + withPhoto.length + ' foto yang sudah ada (wajib konfirmasi setelahnya)</label></div>'
+          : '') +
+        mTbl + uTbl,
+      footer:
+        '<button type="button" class="btn btn-ghost" id="zimp-back">Kembali</button>' +
+        '<button type="button" class="btn btn-primary" id="zimp-go"' + (eligible() === 0 ? ' disabled' : '') + '>' +
+        icon('check', 15) + ' Unggah ' + eligible() + ' Foto</button>',
+    });
+    $('#zimp-back').addEventListener('click', () => renderStep1());
+    const ov = $('#zimp-overwrite');
+    if (ov) ov.addEventListener('change', (e) => {
+      st.overwrite = e.target.checked;
+      renderStep2();
+    });
+    const go = $('#zimp-go');
+    if (go) go.addEventListener('click', uploadAll);
+  }
+
+  async function uploadAll() {
+    const matched = st.entries.filter(x => x.profile && !x.dupFile);
+    const targets = st.overwrite ? matched : matched.filter(x => !x.profile.photo);
+    const replaceCount = targets.filter(x => x.profile.photo).length;
+    openModal({
+      title: 'Konfirmasi Unggah Foto',
+      body: '<p class="small">Unggah <b>' + targets.length + ' foto</b> ke profil pelamar' +
+        (replaceCount ? ' (mengganti ' + replaceCount + ' foto lama)' : '') + '? Lanjutkan?</p>',
+      footer:
+        '<button type="button" class="btn btn-ghost" id="zimp-no">Batal</button>' +
+        '<button type="button" class="btn btn-primary" id="zimp-yes">' + icon('check', 15) + ' Ya, Unggah Sekarang</button>',
+    });
+    $('#zimp-no').addEventListener('click', () => renderStep2());
+    $('#zimp-yes').addEventListener('click', async () => {
+      closeModal();
+      openModal({
+        title: 'Mengunggah Foto...',
+        body: emptyState('clock', 'Memproses', '0/' + targets.length + ' foto terunggah...'),
+        footer: '<button type="button" class="btn btn-ghost" id="zimp-hide">Sembunyikan</button>',
+      });
+      $('#zimp-hide').addEventListener('click', () => { closeModal(); renderView(); });
+      st.results = [];
+      for (let i = 0; i < targets.length; i++) {
+        const x = targets[i];
+        const p = x.profile;
+        try {
+          // Blob dari ZIP dipotong rasio 4×6 memakai fungsi yang sama dengan
+          // unggah manual, lalu profil disimpan lewat API yang sama (upsert).
+          const dataURL = await cropProfilePhoto(new Blob([x.bytes], { type: /\.png$/i.test(x.name) ? 'image/png' : 'image/jpeg' }));
+          await API.saveApplicantProfile(Object.assign({}, p, { applicant_id: p.applicant_id, photo: dataURL }));
+          st.results.push({ name: x.name, ok: true, profile: p.full_name || p.applicant_name || '', reason: '' });
+        } catch (err) {
+          st.results.push({ name: x.name, ok: false, profile: p ? (p.full_name || '') : '', reason: (err && err.message) || 'Gagal mengunggah foto.' });
+        }
+      }
+      renderPhotoResult();
+    });
+  }
+
+  function renderPhotoResult() {
+    const okRows = st.results.filter(r => r.ok);
+    const failRows = st.results.filter(r => !r.ok);
+    st.step = 3;
+    openModal({
+      title: 'Hasil Unggah Foto Massal',
+      wide: true,
+      body:
+        '<div class="grid-stats">' +
+          impStatCard('Foto Diunggah', st.results.length, 'si-blue') +
+          impStatCard('Berhasil', okRows.length, 'si-green') +
+          impStatCard('Gagal', failRows.length, failRows.length ? 'si-red' : 'si-blue') +
+        '</div>' +
+        '<div class="table-wrap imp-preview"><table class="table"><thead><tr>' +
+          '<th>Berkas Foto</th><th>Profil</th><th>Hasil</th><th>Keterangan</th>' +
+        '</tr></thead><tbody>' +
+        st.results.map(r =>
+          '<tr' + (r.ok ? '' : ' class="imp-bad"') + '><td>' + esc(r.name) + '</td>' +
+          '<td>' + esc(r.profile || '-') + '</td>' +
+          '<td>' + (r.ok ? '<span class="badge badge-green">Berhasil</span>' : '<span class="badge badge-red">Gagal</span>') + '</td>' +
+          '<td class="imp-reason">' + esc(r.reason || '-') + '</td></tr>').join('') +
+        '</tbody></table></div>',
+      footer:
+        '<button type="button" class="btn btn-ghost" id="zimp-done">Kembali ke Profil Pelamar</button>' +
+        (failRows.length ? '<button type="button" class="btn btn-outline" id="zimp-dl">' + icon('download', 15) + ' Download Daftar Foto Gagal</button>' : ''),
+    });
+    $('#zimp-done').addEventListener('click', () => { closeModal(); renderView(); });
+    const dl = $('#zimp-dl');
+    if (dl) dl.addEventListener('click', () => {
+      const csv = csvBuild(['berkas_foto', 'profil', 'alasan_gagal'],
+        failRows.map(r => [r.name, r.profile || '', r.reason || '']));
+      downloadFile('daftar-gagal-foto-massal-' + new Date().toISOString().slice(0, 10) + '.csv', csv, 'text/csv;charset=utf-8');
+    });
+  }
+
+  renderStep1();
+}
+
 /* Konfirmasi hapus profil (Superadmin) — hanya baris profil yang terhapus,
    akun pelamar dan data wawancara tetap aman. */
 async function confirmDeleteProfile(applicantId) {
@@ -6087,20 +5418,22 @@ async function confirmDeleteProfile(applicantId) {
 /* ---------- Data Peserta (Superadmin) ---------- */
 
 async function adminPeserta(c, title) {
-  const [users, assignments, results] = await Promise.all([
-    API.listUsers(), API.listAssignments(), API.listResults(),
+  const [users, summaries] = await Promise.all([
+    API.listUsers(), API.listAssessmentSummaries(),
   ]);
   const peserta = users.filter(u => u.role === 'peserta');
 
   if (!peserta.length) {
     c.innerHTML = pageHead(title) + emptyState('users', 'Belum ada peserta',
-      'Tambahkan akun peserta melalui menu "Kelola Pengguna".');
+      'Tambahkan akun peserta melalui menu "Kelola Pengguna" atau "Distribusi Pelamar".');
     return;
   }
 
   const cards = peserta.map(p => {
-    const asg = assignments.find(a => a.participant_id === p.id);
-    const res = results.find(r => r.participant_id === p.id);
+    const mine = summaries.filter(s => s.participant_id === p.id);
+    const nPenilai = mine.length;
+    const nFinal = mine.filter(s => s.status_penilaian === 'final').length;
+    const bestN = mine.length ? Math.max(...mine.map(s => s.n_dinilai)) : 0;
     return '<div class="p-card">' +
       '<div class="p-card-head">' + avatarHTML(p, 64) +
         '<div><div class="cu-name">' + esc(p.name) + '</div>' +
@@ -6114,59 +5447,68 @@ async function adminPeserta(c, title) {
           (p.biodata_completed ? '<span class="badge badge-green">Lengkap</span>' : '<span class="badge badge-orange">Belum Lengkap</span>') + '</span></div>' +
       '</div>' +
       '<div class="p-card-foot">' +
-        '<span class="chip">' + (asg ? asg.question_ids.length : 0) + ' soal ditugaskan</span>' +
-        (res ? statusBadge(res.status) + '<span class="chip">Nilai ' + (res.total != null ? res.total : '—') + '</span>'
-             : '<span class="badge badge-gray">Belum dinilai</span>') +
+        '<span class="chip">Progres tertinggi ' + bestN + '/25</span>' +
+        (nPenilai
+          ? '<span class="chip">' + nPenilai + ' penilai · ' + nFinal + ' final</span>'
+          : '<span class="badge badge-gray">Belum dinilai</span>') +
       '</div>' +
     '</div>';
   }).join('');
 
   c.innerHTML = pageHead(title) +
-    '<div class="card"><p class="muted small">Menampilkan seluruh akun peserta beserta biodata dan foto profil. ' +
-    'Foto tampil persis seperti yang diunggah peserta (otomatis dikompresi saat diunggah).</p></div>' +
+    '<div class="card"><p class="muted small">Menampilkan seluruh akun peserta beserta biodata dan progres penilaian ' +
+    '(dari seluruh pewawancara). Penilaian dilakukan melalui menu Penilaian Wawancara.</p></div>' +
     '<div class="grid-cards">' + cards + '</div>';
 }
 
-/* ---------- Hasil Wawancara (Superadmin) ---------- */
-
+/* ---------- Hasil & Rekapitulasi Wawancara (Superadmin) ----------
+   Rekap penilaian per (peserta × pewawancara) dari sistem baru (skala 10-100).
+   Superadmin dapat: melihat nilai individual (detail per soal + kategori),
+   memantau progres setiap pewawancara, membuka finalisasi untuk koreksi
+   (audit log), dan mengekspor rekapitulasi. Data penilaian lama (pra-migrasi)
+   tetap tersimpan di database dan dapat diekspor dari menu Ekspor Data. */
 async function adminResults(c, title) {
-  const [users, assignments, questions, results] = await Promise.all([
-    API.listUsers(), API.listAssignments(), API.listQuestions(), API.listResults(),
-  ]);
+  const summaries = await API.listAssessmentSummaries();
   const q = ($('#r-search') ? $('#r-search').value.trim().toLowerCase() : '');
   const statusFilter = ($('#r-status') ? $('#r-status').value : 'all');
 
-  const filtered = results
-    .filter(r => statusFilter === 'all' || r.status === statusFilter)
-    .filter(r => {
+  const filtered = summaries
+    .filter(s => statusFilter === 'all' || s.status_penilaian === statusFilter)
+    .filter(s => {
       if (!q) return true;
-      const p = users.find(u => u.id === r.participant_id);
-      const w = users.find(u => u.id === r.interviewer_id);
-      return (p && p.name.toLowerCase().includes(q)) || (w && w.name.toLowerCase().includes(q));
+      return s.participant_name.toLowerCase().includes(q) ||
+        s.interviewer_name.toLowerCase().includes(q);
     })
-    .sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+    .sort((a, b) => new Date(b.last_save || 0) - new Date(a.last_save || 0));
 
-  const rows = filtered.map(r => {
-    const p = users.find(u => u.id === r.participant_id);
-    const w = users.find(u => u.id === r.interviewer_id);
-    const nScored = Object.values(r.scores || {}).filter(v => typeof v === 'number').length;
+  const rows = filtered.map(s => {
+    const kat = scoreCategory(s.avg_nilai);
     return '<tr>' +
-      '<td><div class="cell-user">' + (p ? avatarHTML(p, 32) : '') + '<div>' +
-        '<div class="cu-name">' + (p ? esc(p.name) : '<i class="muted">terhapus</i>') + '</div>' +
-        (p ? '<div class="cu-sub">@' + esc(p.username) + '</div>' : '') + '</div></div></td>' +
-      '<td>' + (w ? esc(w.name) : '<i class="muted">terhapus</i>') + '</td>' +
-      '<td>' + nScored + ' soal</td>' +
-      '<td class="td-num">' + (r.total != null ? r.total : '—') + '</td>' +
-      '<td>' + statusBadge(r.status) + '</td>' +
-      '<td>' + fmtDate(r.updated_at) + '</td>' +
+      '<td><div class="cell-user">' + avatarHTML({ photo: s.participant_photo, name: s.participant_name }, 32) +
+        '<div><div class="cu-name">' + esc(s.participant_name) + '</div>' +
+        '<div class="cu-sub">@' + esc(s.participant_username) + '</div></div></div></td>' +
+      '<td>' + esc(s.interviewer_name) + '</td>' +
+      '<td>' + (s.status_penilaian === 'final'
+        ? '<span class="badge badge-green">Final</span>'
+        : '<span class="badge badge-orange">Draft</span>') + '</td>' +
+      '<td>' + (s.n_dinilai === 25
+        ? '<span class="badge badge-green">25/25</span>'
+        : '<span class="badge ' + (s.n_dinilai > 0 ? 'badge-orange' : 'badge-gray') + '">' + s.n_dinilai + '/25</span>') + '</td>' +
+      '<td class="td-num">' + s.total_nilai + '</td>' +
+      '<td class="td-num">' + (s.avg_nilai != null ? s.avg_nilai : '—') + '</td>' +
+      '<td>' + (kat ? '<span class="badge ' + kat.cls + '">' + esc(kat.label) + '</span>' : '—') + '</td>' +
+      '<td>' + fmtDate(s.last_save) + '</td>' +
       '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-outline btn-sm" data-rview="' + r.id + '">' + icon('eye', 14) + ' Detail</button>' +
-        '<button type="button" class="btn btn-danger btn-sm" data-rdel="' + r.id + '">' + icon('trash', 14) + '</button>' +
+        '<button type="button" class="btn btn-outline btn-sm" data-rview="' + s.participant_id + '|' + s.interviewer_id + '">' + icon('eye', 14) + ' Detail</button>' +
+        (s.status_penilaian === 'final'
+          ? '<button type="button" class="btn btn-danger btn-sm" data-reopen="' + s.participant_id + '|' + s.interviewer_id + '" title="Buka finalisasi untuk koreksi">' + icon('edit', 14) + '</button>'
+          : '') +
       '</div></td>' +
     '</tr>';
   }).join('');
 
-  c.innerHTML = pageHead(title) +
+  c.innerHTML = pageHead(title,
+      '<button type="button" class="btn btn-outline btn-sm" id="r-export">' + icon('download', 15) + ' Ekspor Rekapitulasi</button>') +
     '<div class="card">' +
       '<div class="toolbar">' +
         '<div class="search-wrap">' + icon('search', 15) +
@@ -6174,82 +5516,86 @@ async function adminResults(c, title) {
         '</div>' +
         '<select id="r-status" class="input select-filter">' +
           '<option value="all"' + (statusFilter === 'all' ? ' selected' : '') + '>Semua Status</option>' +
-          '<option value="menunggu"' + (statusFilter === 'menunggu' ? ' selected' : '') + '>Menunggu Penilaian</option>' +
-          '<option value="lulus"' + (statusFilter === 'lulus' ? ' selected' : '') + '>Lulus</option>' +
-          '<option value="tidak_lulus"' + (statusFilter === 'tidak_lulus' ? ' selected' : '') + '>Tidak Lulus</option>' +
+          '<option value="draft"' + (statusFilter === 'draft' ? ' selected' : '') + '>Draft</option>' +
+          '<option value="final"' + (statusFilter === 'final' ? ' selected' : '') + '>Final</option>' +
         '</select>' +
       '</div>' +
       (filtered.length
         ? '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th>Peserta</th><th>Pewawancara</th><th>Penilaian</th><th class="th-num">Total</th><th>Status</th><th>Diperbarui</th><th style="width:180px">Aksi</th></tr></thead>' +
+          '<thead><tr><th>Peserta</th><th>Pewawancara</th><th>Status</th><th>Progres</th><th class="th-num">Total</th><th class="th-num">Nilai Akhir</th><th>Kategori</th><th>Terakhir Disimpan</th><th style="width:170px">Aksi</th></tr></thead>' +
           '<tbody>' + rows + '</tbody></table></div>'
-        : emptyState('clipboard', 'Belum ada hasil',
-          'Hasil wawancara dibuat oleh pewawancara melalui menu "Hasil Uji".')) +
+        : emptyState('clipboard', 'Belum ada penilaian',
+          'Penilaian dibuat melalui menu Penilaian Wawancara (oleh pewawancara atau Superadmin).')) +
+      '<p class="hint">Nilai akhir = total ÷ 25 (skala 10-100). Penilaian setiap pewawancara tersimpan independen. ' +
+      'Buka finalisasi hanya untuk koreksi — seluruh perubahan tercatat pada Audit Log.</p>' +
     '</div>';
 
+  $('#r-export').addEventListener('click', exportRekapPenilaian);
   $('#r-search').addEventListener('input', () => renderView());
   $('#r-status').addEventListener('change', () => renderView());
   $$('button[data-rview]', c).forEach(b =>
-    b.addEventListener('click', () => openResultDetail(b.dataset.rview)));
-  $$('button[data-rdel]', c).forEach(b =>
-    b.addEventListener('click', () => confirmDeleteResult(b.dataset.rdel)));
+    b.addEventListener('click', async () => {
+      const [pid, iid] = b.dataset.rview.split('|');
+      const s = summaries.find(x => x.participant_id === pid && x.interviewer_id === iid);
+      if (s) await openAssessmentDetail(s);
+    }));
+  $$('button[data-reopen]', c).forEach(b =>
+    b.addEventListener('click', async () => {
+      const [pid, iid] = b.dataset.reopen.split('|');
+      const s = summaries.find(x => x.participant_id === pid && x.interviewer_id === iid);
+      if (!s) return;
+      confirmDialog({
+        title: 'Buka Finalisasi (Koreksi)',
+        message: 'Buka finalisasi penilaian <b>' + esc(s.participant_name) + '</b> oleh <b>' +
+          esc(s.interviewer_name) + '</b>? Status kembali menjadi draf sehingga dapat dikoreksi. ' +
+          'Tindakan ini tercatat pada Audit Log.',
+        okLabel: 'Buka Finalisasi',
+        onOk: async () => {
+          try {
+            await API.reopenAssessment(pid, iid);
+            toast('Finalisasi dibuka untuk koreksi.', 'success');
+            renderView();
+          } catch (err) {
+            toast(err.message || 'Gagal membuka finalisasi.', 'error');
+          }
+        },
+      });
+    }));
 }
 
-async function openResultDetail(resultId) {
-  const [users, assignments, questions, results] = await Promise.all([
-    API.listUsers(), API.listAssignments(), API.listQuestions(), API.listResults(),
-  ]);
-  const r = results.find(x => x.id === resultId);
-  if (!r) return;
-  const p = users.find(u => u.id === r.participant_id);
-  const w = users.find(u => u.id === r.interviewer_id);
-  const asg = assignments.find(a => a.participant_id === r.participant_id);
-  const ids = (asg && asg.question_ids.length) ? asg.question_ids : Object.keys(r.scores || {});
+/* Ekspor rekapitulasi hasil penilaian (CSV): rekap per penilai + detail per soal */
+async function exportRekapPenilaian() {
+  const summaries = await API.listAssessmentSummaries();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const rekap = csvBuild(
+    ['peserta', 'username', 'pewawancara', 'progres_dinilai', 'total_nilai', 'nilai_akhir_rata2',
+     'kategori', 'status', 'waktu_finalisasi'],
+    summaries.map(s => {
+      const kat = scoreCategory(s.avg_nilai);
+      return [s.participant_name, s.participant_username, s.interviewer_name,
+        s.n_dinilai + '/25', s.total_nilai, s.avg_nilai != null ? s.avg_nilai : '',
+        kat ? kat.label : '', s.status_penilaian === 'final' ? 'Final' : 'Draft',
+        s.finalized_at || ''];
+    }));
+  downloadFile('rekap-penilaian-wawancara-' + stamp + '.csv', rekap, 'text/csv;charset=utf-8');
 
-  const rows = ids.map((qid, i) => {
-    const q = questions.find(x => x.id === qid);
-    const v = r.scores ? r.scores[qid] : undefined;
-    return '<tr><td>' + (i + 1) + '</td><td>' + (q ? esc(q.text) : '<i class="muted">(terhapus)</i>') + '</td>' +
-      '<td class="td-num">' + (typeof v === 'number' ? v : '-') + '</td></tr>';
-  }).join('');
-
-  openModal({
-    title: 'Detail Hasil Wawancara',
-    wide: true,
-    body:
-      '<div class="detail-meta">' +
-        '<p><span>Peserta:</span> ' + (p ? esc(p.name) + ' (@' + esc(p.username) + ')' : '—') + '</p>' +
-        '<p><span>Pewawancara:</span> ' + (w ? esc(w.name) : '—') + '</p>' +
-        '<p><span>Status:</span> ' + statusBadge(r.status) + '</p>' +
-        '<p><span>Total Nilai:</span> <b>' + (r.total != null ? r.total : '—') + '</b> (rata-rata skala 0–100)</p>' +
-        '<p><span>Diperbarui:</span> ' + fmtDate(r.updated_at) + '</p>' +
-      '</div>' +
-      '<div class="table-wrap" style="margin-top:14px"><table class="table">' +
-      '<thead><tr><th style="width:44px">No</th><th>Pertanyaan</th><th class="th-num" style="width:90px">Nilai</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody></table></div>' +
-      '<div style="margin-top:14px"><h4 class="card-title">Catatan</h4>' +
-      '<p class="small">' + (r.notes ? esc(r.notes) : '<i class="muted">Tidak ada catatan.</i>') + '</p></div>',
-    footer: '<button type="button" class="btn btn-primary" data-close>Tutup</button>',
-  });
-}
-
-async function confirmDeleteResult(id) {
-  const results = await API.listResults();
-  const users = await API.listUsers();
-  const r = results.find(x => x.id === id);
-  if (!r) return;
-  const p = users.find(u => u.id === r.participant_id);
-  confirmDialog({
-    title: 'Hapus Hasil',
-    message: 'Yakin menghapus hasil wawancara peserta <b>' + (p ? esc(p.name) : '?') + '</b>?' +
-      '<br><br>Data nilai dan catatan akan hilang permanen dan peserta tidak lagi melihat hasil.',
-    okLabel: 'Hapus',
-    onOk: async () => {
-      await API.deleteResult(id);
-      toast('Hasil wawancara dihapus.', 'success');
-      renderView();
-    },
-  });
+  const detailRows = [];
+  for (const s of summaries) {
+    try {
+      const a = await API.getAssessment(s.participant_id, s.interviewer_id);
+      a.questions.forEach((q, i) => {
+        const v = a.scores[q.id];
+        const kat = scoreCategory(v);
+        detailRows.push([s.participant_name, s.interviewer_name, i + 1, q.text,
+          typeof v === 'number' ? v : '', kat ? kat.label : '']);
+      });
+    } catch (e) { /* lewati baris yang tidak dapat dibuka */ }
+  }
+  const detail = csvBuild(
+    ['peserta', 'pewawancara', 'no_soal', 'pertanyaan', 'nilai', 'kategori'],
+    detailRows);
+  downloadFile('detail-nilai-wawancara-' + stamp + '.csv', detail, 'text/csv;charset=utf-8');
+  toast('Rekapitulasi (rekap + detail per soal) berhasil diunduh.', 'success');
 }
 
 /* ---------- Ekspor Data (khusus Superadmin) ---------- */
@@ -6280,21 +5626,26 @@ async function adminExport(c, title) {
 
   c.innerHTML = pageHead(title) +
     '<div class="card"><h2 class="card-title">Unduh Data Aplikasi</h2>' +
-    '<p class="muted small">Fitur unduh hanya tersedia untuk Superadmin. Data diambil dari penyimpanan lokal aplikasi; ' +
-    'setelah migrasi ke Neon, ekspor dilakukan dari REST API dengan fungsi yang sama.</p></div>' +
+    '<p class="muted small">Fitur unduhan hanya tersedia untuk Superadmin. Penilaian aktif tersimpan pada tabel ' +
+    'interview_scores dan interview_assessments; data penilaian lama (pra-migrasi instrumen) tetap tersimpan pada ' +
+    'tabel results sebagai arsip historis.</p></div>' +
     '<div class="grid-export">' +
-      '<div class="card export-card"><h2 class="card-title">' + icon('download', 16) + ' Backup JSON</h2>' +
-        '<p class="muted small">Seluruh tabel (users, questions, assignments, results) dalam satu file JSON — cocok untuk backup atau import ke database.</p>' +
+      '<div class="card export-card"><h2 class="card-title">' + icon('download', 16) + ' Backup JSON (lengkap)</h2>' +
+        '<p class="muted small">Seluruh tabel (users, questions, assignments, results historis, interview_scores, ' +
+        'interview_assessments) dalam satu berkas JSON.</p>' +
         '<button type="button" class="btn btn-primary btn-sm" id="exp-json">Unduh testint-backup.json</button></div>' +
       '<div class="card export-card"><h2 class="card-title">' + icon('users', 16) + ' CSV Pengguna</h2>' +
         '<p class="muted small">Seluruh akun: nama, username, role, email, status biodata.</p>' +
         '<button type="button" class="btn btn-outline btn-sm" id="exp-users">Unduh users.csv</button></div>' +
-      '<div class="card export-card"><h2 class="card-title">' + icon('list', 16) + ' CSV Pertanyaan</h2>' +
-        '<p class="muted small">Master list pertanyaan beserta kategorinya.</p>' +
+      '<div class="card export-card"><h2 class="card-title">' + icon('list', 16) + ' CSV Instrumen Wawancara</h2>' +
+        '<p class="muted small">25 pertanyaan baku beserta kelompoknya.</p>' +
         '<button type="button" class="btn btn-outline btn-sm" id="exp-questions">Unduh questions.csv</button></div>' +
-      '<div class="card export-card"><h2 class="card-title">' + icon('clipboard', 16) + ' CSV Hasil Wawancara</h2>' +
-        '<p class="muted small">Nilai per pertanyaan, total, status, dan catatan setiap peserta.</p>' +
-        '<button type="button" class="btn btn-outline btn-sm" id="exp-results">Unduh results.csv</button></div>' +
+      '<div class="card export-card"><h2 class="card-title">' + icon('clipboard', 16) + ' CSV Rekapitulasi Penilaian</h2>' +
+        '<p class="muted small">Rekap per (peserta × pewawancara): progres, total, nilai akhir, kategori, status final — plus detail nilai per pertanyaan.</p>' +
+        '<button type="button" class="btn btn-outline btn-sm" id="exp-rekap">Unduh rekap-penilaian.csv</button></div>' +
+      '<div class="card export-card"><h2 class="card-title">' + icon('chart', 16) + ' CSV Hasil Lama (historis)</h2>' +
+        '<p class="muted small">Arsip penilaian pra-migrasi instrumen (tabel results) — untuk dokumentasi.</p>' +
+        '<button type="button" class="btn btn-outline btn-sm" id="exp-results">Unduh results-lama.csv</button></div>' +
     '</div>';
 
   $('#exp-json').addEventListener('click', async () => {
@@ -6303,7 +5654,8 @@ async function adminExport(c, title) {
       users: await API.listUsers(),
       questions: await API.listQuestions(),
       assignments: await API.listAssignments(),
-      results: await API.listResults(),
+      results_legacy: await API.listResults(),
+      interview_assessments: await API.listAssessmentSummaries(),
     };
     downloadFile('testint-backup-' + stamp + '.json', JSON.stringify(data, null, 2), 'application/json');
     toast('Backup JSON diunduh.', 'success');
@@ -6321,670 +5673,38 @@ async function adminExport(c, title) {
   $('#exp-questions').addEventListener('click', async () => {
     const questions = await API.listQuestions();
     const csv = toCSV(
-      ['id', 'text', 'category', 'created_at'],
-      questions.map(q => [q.id, q.text, q.category, q.created_at]));
-    downloadFile('testint-questions-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
-    toast('CSV pertanyaan diunduh.', 'success');
+      ['no', 'id', 'kelompok', 'aspek', 'pertanyaan'],
+      questions.map(q => {
+        const it = INSTR_MAP[q.id];
+        return [INSTRUMEN_25.findIndex(x => x.id === q.id) + 1, q.id,
+          it ? INSTRUMEN_KELOMPOK[it.kelompok] : '', it ? it.aspek : q.category, q.text];
+      }));
+    downloadFile('testint-instrumen-wawancara-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
+    toast('CSV instrumen wawancara diunduh.', 'success');
   });
 
+  $('#exp-rekap').addEventListener('click', exportRekapPenilaian);
+
   $('#exp-results').addEventListener('click', async () => {
-    const [users, questions, assignments, results] = await Promise.all([
-      API.listUsers(), API.listQuestions(), API.listAssignments(), API.listResults(),
-    ]);
+    const [users, results] = await Promise.all([API.listUsers(), API.listResults()]);
     const csv = toCSV(
-      ['peserta', 'username', 'pewawancara', 'jumlah_soal_dinilai', 'total', 'status', 'catatan', 'diperbarui', 'detail_nilai'],
+      ['peserta', 'pewawancara', 'jumlah_nilai', 'total', 'status', 'catatan', 'diperbarui', 'detail_nilai'],
       results.map(r => {
         const p = users.find(u => u.id === r.participant_id);
         const w = users.find(u => u.id === r.interviewer_id);
-        const asg = assignments.find(a => a.participant_id === r.participant_id);
-        const ids = (asg && asg.question_ids.length) ? asg.question_ids : Object.keys(r.scores || {});
-        const detail = ids.map((qid, i) => {
-          const q = questions.find(x => x.id === qid);
-          const v = r.scores ? r.scores[qid] : null;
-          return (i + 1) + '. ' + (q ? q.text : '(terhapus)') + ' = ' + (typeof v === 'number' ? v : '-');
-        }).join(' | ');
+        const detail = Object.keys(r.scores || {}).map(qid =>
+          qid + ' = ' + (typeof r.scores[qid] === 'number' ? r.scores[qid] : '-')).join(' | ');
         const nScored = Object.values(r.scores || {}).filter(v => typeof v === 'number').length;
-        return [
-          p ? p.name : '(terhapus)',
-          p ? p.username : '',
-          w ? w.name : '(terhapus)',
-          nScored,
-          r.total != null ? r.total : '',
-          STATUS_LABEL[r.status] || r.status,
-          r.notes || '',
-          r.updated_at,
-          detail,
-        ];
+        return [p ? p.name : '(terhapus)', w ? w.name : '(terhapus)', nScored,
+          r.total != null ? r.total : '', STATUS_LABEL[r.status] || r.status,
+          r.notes || '', r.updated_at, detail];
       }));
-    downloadFile('testint-results-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
-    toast('CSV hasil wawancara diunduh.', 'success');
+    downloadFile('testint-results-lama-' + stamp + '.csv', csv, 'text/csv;charset=utf-8');
+    toast('CSV hasil lama (historis) diunduh.', 'success');
   });
 }
 
 /* ============================== MODAL, KONFIRMASI & TOAST ============================== */
-
-/* ============================== PANEL WAWANCARA (Superadmin) ==============================
-   Penugasan maksimal 3 pewawancara per pelamar. Batas dijaga pula oleh trigger
-   database trg_panel_max3 (level database, bukan hanya UI). */
-
-function panelMemberChip(m, removable) {
-  const st = m.session_status; // null=belum, draft, final
-  const cls = st === 'final' ? 'pm-final' : (st === 'draft' ? 'pm-draft' : 'pm-empty');
-  const label = st === 'final' ? 'Final' : (st === 'draft' ? 'Draft' : 'Belum mulai');
-  return '<span class="panel-member ' + cls + '">' +
-    '<span class="dot"></span>' +
-    '<span class="pm-name">' + esc(m.examiner_name || '?') + '</span>' +
-    '<span class="pm-val">' + (m.session_total != null ? esc(String(m.session_total)) : label) + '</span>' +
-    (removable
-      ? '<button type="button" class="chip-btn" title="Keluarkan dari panel" data-pm-del="' + m.examiner_id + '">' + icon('x', 12) + '</button>'
-      : '') +
-    '</span>';
-}
-
-async function adminPanel(c, title) {
-  const [rekap, users] = await Promise.all([API.listRekap(), API.listUsers()]);
-  const examiners = users.filter(u => u.role === 'pewawancara');
-
-  const unitF = ($('#pn-unit') ? $('#pn-unit').value : 'all');
-  const q = ($('#pn-search') ? $('#pn-search').value.trim().toLowerCase() : '');
-  const units = await API.listUnits();
-
-  const dijadwalkan = rekap.filter(r => r.n_panel > 0);
-  const lengkap = dijadwalkan.filter(r => r.complete);
-  const belum = dijadwalkan.filter(r => !r.complete);
-
-  const filtered = rekap
-    .filter(r => unitF === 'all' || r.unit_id === unitF)
-    .filter(r => !q || r.applicant_name.toLowerCase().includes(q) || r.applicant_username.toLowerCase().includes(q));
-
-  const rows = filtered.map(r =>
-    '<tr>' +
-      '<td><div class="cell-user">' + avatarHTML(r, 36) + '<div>' +
-        '<div class="cu-name">' + esc(r.applicant_name) + '</div>' +
-        '<div class="cu-sub">@' + esc(r.applicant_username) + '</div></div></div></td>' +
-      '<td><span class="chip">' + esc(r.unit_name || 'Belum ditempatkan') + '</span></td>' +
-      '<td>' + (r.profesi ? '<span class="badge badge-blue">' + esc(r.profesi) + '</span>' : '<span class="muted">—</span>') +
-        (r.nama_formasi ? '<div class="cu-sub">' + esc(r.nama_formasi) + '</div>' : '') + '</td>' +
-      '<td><div class="panel-chips">' +
-        (r.panel.length
-          ? r.panel.map(m => panelMemberChip(m, true)).join('')
-          : '<span class="muted small">Belum ada pewawancara</span>') +
-      '</div></td>' +
-      '<td>' + (r.n_panel
-        ? '<span class="badge ' + (r.complete ? 'badge-green' : 'badge-orange') + '">' + r.n_final + '/' + r.n_panel + ' final</span>'
-        : '<span class="badge badge-gray">0/3</span>') + '</td>' +
-      '<td><button type="button" class="btn btn-primary btn-sm" data-panel="' + r.applicant_id + '">' +
-        icon('edit', 13) + ' Atur Panel</button></td>' +
-    '</tr>').join('');
-
-  c.innerHTML = pageHead(title) +
-    '<div class="grid-stats">' +
-      statCard('users', 'si-blue', dijadwalkan.length, 'Pelamar Dijadwalkan') +
-      statCard('check', 'si-green', lengkap.length, 'Panel Lengkap') +
-      statCard('clock', 'si-orange', belum.length, 'Belum Lengkap') +
-      statCard('unit', 'si-navy', examiners.length, 'Akun Pewawancara') +
-    '</div>' +
-    '<div class="card">' +
-      '<div class="toolbar">' +
-        '<div class="search-wrap">' + icon('search', 15) +
-          '<input id="pn-search" class="input search-input" placeholder="Cari nama pelamar..." value="' + esc(q) + '">' +
-        '</div>' +
-        '<select id="pn-unit" class="input select-filter">' +
-          '<option value="all">Semua Unit</option>' +
-          units.map(u => '<option value="' + u.id + '"' + (unitF === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('') +
-        '</select>' +
-        '<span class="badge badge-navy">' + filtered.length + ' pelamar</span>' +
-      '</div>' +
-      '<p class="muted small">Tetapkan <b>maksimal 3 pewawancara</b> untuk setiap pelamar. Ketiganya menilai secara ' +
-      '<b>independen dan rahasia</b>; total dan rata-rata dihitung otomatis setelah ketiganya final. ' +
-      'Anggota panel yang sudah FINAL tidak dapat dikeluarkan sebelum penilaiannya dibuka kembali.</p>' +
-      '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>Pelamar</th><th>Unit Formasi</th><th>Profesi / Formasi</th><th>Panel Pewawancara</th>' +
-      '<th style="width:110px">Progres</th><th style="width:160px">Aksi</th></tr></thead>' +
-      '<tbody>' + rows + '</tbody></table></div>' +
-    '</div>';
-
-  $$('#pn-search, #pn-unit', c).forEach(el => {
-    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => renderView());
-  });
-  $$('button[data-panel]', c).forEach(b =>
-    b.addEventListener('click', () => openPanelModal(b.dataset.panel)));
-  $$('button[data-pm-del]', c).forEach(b =>
-    b.addEventListener('click', async () => {
-      // Keluarkan langsung dari chip (dengan konfirmasi bila ada draft)
-      const row = rekap.find(r => r.panel.some(m => m.examiner_id === b.dataset.pmDel));
-      if (!row) return;
-      const m = row.panel.find(x => x.examiner_id === b.dataset.pmDel);
-      await confirmRemovePanelMember(row, m, [m.examiner_id]);
-    }));
-}
-
-async function confirmRemovePanelMember(row, member, finalIds) {
-  const drafts = row.panel.filter(m =>
-    finalIds.includes(m.examiner_id) && m.session_status === 'draft');
-  confirmDialog({
-    title: 'Keluarkan dari Panel',
-    message: 'Keluarkan <b>' + esc(member.examiner_name) + '</b> dari panel pelamar <b>' +
-      esc(row.applicant_name) + '</b>?' +
-      (drafts.length
-        ? '<br><br><b>Perhatian:</b> draft penilaian (' + drafts.length + ') beserta nilainya akan terhapus.'
-        : ''),
-    okLabel: 'Keluarkan',
-    onOk: async () => {
-      try {
-        const sisa = row.panel.filter(m => !finalIds.includes(m.examiner_id)).map(m => m.examiner_id);
-        await API.savePanel(row.applicant_id, sisa);
-        toast('Panel diperbarui.', 'success');
-        renderView();
-      } catch (err) { toast(err.message || 'Gagal memperbarui panel.', 'error'); }
-    },
-  });
-}
-
-async function openPanelModal(applicantId) {
-  const [rekap, users, units] = await Promise.all([API.listRekap(), API.listUsers(), API.listUnits()]);
-  const row = rekap.find(r => r.applicant_id === applicantId);
-  if (!row) { toast('Pelamar tidak ditemukan.', 'error'); return; }
-  const examiners = users.filter(u => u.role === 'pewawancara');
-  const exInUnit = new Set();
-  // Pewawancara dengan penugasan aktif pada unit pelamar ditandai
-  try {
-    const eua = await API.listExaminerAssignments();
-    eua.filter(x => x.status === 'aktif' && x.unit_id === row.unit_id)
-      .forEach(x => exInUnit.add(x.examiner_id));
-  } catch (e) { /* abaikan */ }
-
-  const slots = [0, 1, 2].map(i => {
-    const cur = row.panel[i];
-    const opts = examiners.map(u =>
-      '<option value="' + u.id + '"' + (cur && cur.examiner_id === u.id ? ' selected' : '') + '>' +
-      esc(u.name) + ' (@' + esc(u.username) + ')' +
-      (exInUnit.has(u.id) ? ' ✓unit' : '') + '</option>').join('');
-    return '<div class="field"><label>Pewawancara ' + (i + 1) + '</label>' +
-      '<select class="input pn-slot"' + (cur ? ' data-current="' + cur.examiner_id + '"' : '') + '>' +
-      '<option value="">— kosongkan —</option>' + opts + '</select>' +
-      (cur
-        ? '<p class="hint">Status penilaian: <b>' + (cur.session_status === 'final' ? 'FINAL (terkunci)' :
-            cur.session_status === 'draft' ? 'draft — dihapus bila dikeluarkan' : 'belum mulai') + '</b></p>'
-        : '<p class="hint">Kosong.</p>') +
-      '</div>';
-  }).join('');
-
-  openModal({
-    title: 'Panel Pewawancara — ' + row.applicant_name,
-    wide: true,
-    body:
-      '<div class="detail-meta">' +
-        '<p><span>Pelamar:</span> ' + esc(row.applicant_name) + ' (@' + esc(row.applicant_username) + ')</p>' +
-        '<p><span>Unit:</span> ' + esc(row.unit_name || 'Belum ditempatkan') + '</p>' +
-        '<p><span>Profesi/Formasi:</span> ' + esc(row.profesi || '—') + (row.nama_formasi ? ' · ' + esc(row.nama_formasi) : '') + '</p>' +
-      '</div>' +
-      '<p class="muted small">Tanda <b>✓unit</b> = pewawancara memiliki penugasan aktif pada unit pelamar ini ' +
-      '(disarankan). Pewawancara hanya dapat menilai bila juga tergabung pada unit penugasan aktifnya.</p>' +
-      slots,
-    footer:
-      '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-      '<button type="button" class="btn btn-primary" id="pn-save">' + icon('check', 16) + ' Simpan Panel</button>',
-  });
-
-  $('#pn-save').addEventListener('click', async () => {
-    const ids = $$('#modal-root .pn-slot').map(s => s.value).filter(Boolean);
-    if (new Set(ids).size !== ids.length) {
-      toast('Pilih pewawancara yang berbeda pada setiap slot (maksimal 3, tanpa duplikat).', 'error');
-      return;
-    }
-    // Anggota lama yang dikeluarkan dan punya draft → konfirmasi dulu
-    const removedDraft = row.panel.filter(m =>
-      m.session_status === 'draft' && !ids.includes(m.examiner_id));
-    const removedFinal = row.panel.filter(m =>
-      m.session_status === 'final' && !ids.includes(m.examiner_id));
-    if (removedFinal.length) {
-      toast('Penilaian ' + esc(removedFinal[0].examiner_name) + ' masih FINAL — buka kembali lewat menu Rekapitulasi terlebih dahulu.', 'error');
-      return;
-    }
-    const doSave = async () => {
-      try {
-        await API.savePanel(applicantId, ids);
-        toast('Panel pewawancara tersimpan (' + ids.length + '/3).', 'success');
-        closeModal();
-        renderView();
-      } catch (err) { toast(err.message || 'Gagal menyimpan panel.', 'error'); }
-    };
-    if (removedDraft.length) {
-      confirmDialog({
-        title: 'Hapus Draft Penilaian',
-        message: 'Mengeluarkan pewawancara yang sudah memiliki <b>draft penilaian</b> akan menghapus draft ' +
-          'beserta nilainya (' + removedDraft.map(m => esc(m.examiner_name)).join(', ') + '). Lanjutkan?',
-        okLabel: 'Ya, Lanjutkan',
-        onOk: doSave,
-      });
-    } else {
-      doSave();
-    }
-  });
-}
-
-/* ============================== REKAPITULASI PENILAIAN (Superadmin) ==============================
-   Rekap seluruh pelamar: nilai ketiga pewawancara secara terpisah, total,
-   rata-rata, status Lengkap/Belum Lengkap, filter, ekspor Excel, cetak PDF. */
-
-const rkStatusBadge = (r) => {
-  if (!r.n_panel) return '<span class="badge badge-gray">Belum Ditugaskan</span>';
-  return r.complete
-    ? '<span class="badge badge-green">Lengkap</span>'
-    : '<span class="badge badge-orange">Belum Lengkap</span>';
-};
-
-const rkMemberCell = (m) => {
-  if (!m) return '<span class="muted">—</span>';
-  const val = m.session_status === 'final' && m.session_total != null
-    ? '<b>' + esc(String(m.session_total)) + '</b>'
-    : '<span class="muted small">' + (m.session_status === 'draft' ? 'draft' : 'belum') + '</span>';
-  return '<div class="rk-member">' + esc(m.examiner_name || '?') + '<div>' + val + '</div></div>';
-};
-
-async function adminRekap(c, title) {
-  const [rekap, units] = await Promise.all([API.listRekap(), API.listUnits()]);
-  const q = ($('#rk-search') ? $('#rk-search').value.trim().toLowerCase() : '');
-  const unitF = ($('#rk-unit') ? $('#rk-unit').value : 'all');
-  const profF = ($('#rk-prof') ? $('#rk-prof').value : 'all');
-  const stF = ($('#rk-status') ? $('#rk-status').value : 'all');
-
-  const profs = [...new Set(rekap.map(r => r.profesi).filter(Boolean))].sort();
-  const dijadwalkan = rekap.filter(r => r.n_panel > 0);
-  const lengkap = dijadwalkan.filter(r => r.complete);
-
-  const filtered = rekap
-    .filter(r => unitF === 'all' || r.unit_id === unitF)
-    .filter(r => profF === 'all' || (profF === 'tanpa' ? !r.profesi : r.profesi === profF))
-    .filter(r => stF === 'all' || (stF === 'lengkap' ? r.complete :
-      stF === 'belum' ? (r.n_panel > 0 && !r.complete) : !r.n_panel))
-    .filter(r => !q || r.applicant_name.toLowerCase().includes(q) ||
-      r.applicant_username.toLowerCase().includes(q) ||
-      (r.nama_formasi || '').toLowerCase().includes(q));
-
-  const rows = filtered.map((r, i) =>
-    '<tr>' +
-      '<td>' + (i + 1) + '</td>' +
-      '<td><div class="cell-user">' + avatarHTML(r, 32) + '<div>' +
-        '<div class="cu-name">' + esc(r.applicant_name) + '</div>' +
-        '<div class="cu-sub">@' + esc(r.applicant_username) + '</div></div></div></td>' +
-      '<td>' + (r.nama_formasi ? esc(r.nama_formasi) : '<span class="muted">—</span>') +
-        (r.kode_formasi ? '<div class="cu-sub">' + esc(r.kode_formasi) + '</div>' : '') + '</td>' +
-      '<td><span class="chip">' + esc(r.unit_name || '—') + '</span></td>' +
-      '<td>' + rkMemberCell(r.panel[0]) + '</td>' +
-      '<td>' + rkMemberCell(r.panel[1]) + '</td>' +
-      '<td>' + rkMemberCell(r.panel[2]) + '</td>' +
-      '<td class="td-num">' + (r.total != null ? '<b>' + r.total + '</b>' : '—') + '</td>' +
-      '<td class="td-num">' + (r.average != null ? '<b>' + r.average + '</b>' : '—') + '</td>' +
-      '<td>' + rkStatusBadge(r) + '</td>' +
-      '<td><div class="td-actions">' +
-        '<button type="button" class="btn btn-outline btn-sm" data-rk="' + r.applicant_id + '">' + icon('eye', 13) + ' Detail</button>' +
-        '<button type="button" class="btn btn-outline btn-sm" data-rk-print="' + r.applicant_id + '" title="Cetak hasil penilaian (PDF)">' + icon('download', 13) + '</button>' +
-      '</div></td>' +
-    '</tr>').join('');
-
-  c.innerHTML = pageHead(title,
-      '<div class="page-actions">' +
-        '<button type="button" class="btn btn-outline btn-sm" id="rk-print">' + icon('download', 15) + ' Cetak / PDF</button>' +
-        '<button type="button" class="btn btn-primary btn-sm" id="rk-excel">' + icon('download', 15) + ' Ekspor Excel</button>' +
-      '</div>') +
-    '<div class="grid-stats">' +
-      statCard('users', 'si-blue', dijadwalkan.length, 'Pelamar Dijadwalkan') +
-      statCard('check', 'si-green', lengkap.length, '3 Penilaian Lengkap') +
-      statCard('clock', 'si-orange', dijadwalkan.length - lengkap.length, 'Penilaian Belum Lengkap') +
-      statCard('chart', 'si-navy', dijadwalkan.length ? rekap.filter(r => r.complete).length + '/' + dijadwalkan.length : '-', 'Rasio Lengkap') +
-    '</div>' +
-    '<div class="card">' +
-      '<div class="toolbar">' +
-        '<div class="search-wrap">' + icon('search', 15) +
-          '<input id="rk-search" class="input search-input" placeholder="Cari nama pelamar / formasi..." value="' + esc(q) + '">' +
-        '</div>' +
-        '<select id="rk-unit" class="input select-filter">' +
-          '<option value="all">Semua Unit Penempatan</option>' +
-          units.map(u => '<option value="' + u.id + '"' + (unitF === u.id ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('') +
-        '</select>' +
-        '<select id="rk-prof" class="input select-filter">' +
-          '<option value="all">Semua Profesi</option>' +
-          '<option value="tanpa"' + (profF === 'tanpa' ? ' selected' : '') + '>Tanpa Profesi</option>' +
-          profs.map(p => '<option value="' + esc(p) + '"' + (profF === p ? ' selected' : '') + '>' + esc(p) + '</option>').join('') +
-        '</select>' +
-        '<select id="rk-status" class="input select-filter">' +
-          '<option value="all"' + (stF === 'all' ? ' selected' : '') + '>Semua Status</option>' +
-          '<option value="lengkap"' + (stF === 'lengkap' ? ' selected' : '') + '>Lengkap</option>' +
-          '<option value="belum"' + (stF === 'belum' ? ' selected' : '') + '>Belum Lengkap</option>' +
-          '<option value="belum_ditugaskan"' + (stF === 'belum_ditugaskan' ? ' selected' : '') + '>Belum Ditugaskan</option>' +
-        '</select>' +
-        '<span class="badge badge-navy">' + filtered.length + ' pelamar</span>' +
-      '</div>' +
-      '<p class="muted small">Total nilai wawancara = penjumlahan nilai akhir ketiga pewawancara; ' +
-      'rata-rata = total ÷ 3. <b>Nilai akhir baru ditetapkan setelah ketiga pewawancara final</b> — ' +
-      'pewawancara yang belum menilai tidak dianggap nol. Sebagai Superadmin Anda melihat seluruh rincian; ' +
-      'pewawancara tidak dapat melihat nilai milik pewawancara lain.</p>' +
-      (filtered.length
-        ? '<div class="table-wrap"><table class="table rk-table">' +
-          '<thead><tr><th style="width:44px">No</th><th>Pelamar</th><th>Formasi</th><th>Unit</th>' +
-          '<th>Pewawancara 1</th><th>Pewawancara 2</th><th>Pewawancara 3</th>' +
-          '<th class="th-num">Total Nilai</th><th class="th-num">Rata-rata</th><th>Status</th><th style="width:170px">Aksi</th></tr></thead>' +
-          '<tbody>' + rows + '</tbody></table></div>'
-        : emptyState('chart', 'Tidak ada data', 'Tidak ada pelamar yang cocok dengan filter yang dipilih.')) +
-    '</div>';
-
-  $$('#rk-search, #rk-unit, #rk-prof, #rk-status', c).forEach(el => {
-    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => renderView());
-  });
-  $('#rk-excel').addEventListener('click', () => rekapExcelExport(filtered));
-  $('#rk-print').addEventListener('click', () => printRekapHTML(filtered));
-  $$('button[data-rk]', c).forEach(b =>
-    b.addEventListener('click', () => openRekapDetail(b.dataset.rk)));
-  $$('button[data-rk-print]', c).forEach(b =>
-    b.addEventListener('click', async () => {
-      try {
-        const d = await API.getRekapDetail(b.dataset.rkPrint);
-        printRekapDetail(d);
-      } catch (err) { toast(err.message || 'Gagal memuat detail.', 'error'); }
-    }));
-}
-
-/* ---------- Detail rekap (modal): nilai ketiga pewawancara terpisah ---------- */
-async function openRekapDetail(applicantId) {
-  let d;
-  try {
-    d = await API.getRekapDetail(applicantId);
-  } catch (err) { toast(err.message || 'Gagal memuat detail.', 'error'); return; }
-  const r = d.rekap;
-  const sessByEx = {};
-  d.sessions.forEach(s => { sessByEx[s.examiner_id] = s; });
-  const scoreKey = {};
-  d.scores.forEach(s => {
-    scoreKey[s.examiner_id + '|' + s.question_id] = s;
-  });
-  const members = r.panel;
-  const catById = {};
-  d.categories.forEach(c => { catById[c.id] = c; });
-
-  // Ringkasan per pewawancara
-  const sumRows = members.map((m, i) => {
-    const s = sessByEx[m.examiner_id];
-    return '<tr>' +
-      '<td>Pewawancara ' + (i + 1) + '</td>' +
-      '<td>' + esc(m.examiner_name || '?') + '</td>' +
-      '<td>' + (s
-        ? (s.status === 'final' ? '<span class="badge badge-green">Final</span>' : '<span class="badge badge-orange">Draft</span>')
-        : '<span class="badge badge-gray">Belum Mulai</span>') + '</td>' +
-      '<td class="td-num">' + (s && s.total_score != null ? '<b>' + s.total_score + '</b>' : '—') + '</td>' +
-      '<td>' + (s && s.recommendation
-        ? (s.recommendation === 'lulus' ? '<span class="badge badge-green">Lulus</span>' : '<span class="badge badge-red">Tidak Lulus</span>')
-        : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (s && s.finalized_at ? fmtDate(s.finalized_at) : '<span class="muted">—</span>') + '</td>' +
-      '<td>' + (s && s.status === 'final'
-        ? '<button type="button" class="btn btn-outline btn-sm" data-rk-reopen="' + m.examiner_id + '">Buka Kembali</button>'
-        : '<span class="muted small">' + (s && s.reopen_count ? 'Pernah dibuka ' + s.reopen_count + '×' : '') + '</span>') + '</td>' +
-    '</tr>';
-  }).join('');
-
-  // Nilai per kategori × pewawancara
-  const qsByCat = {};
-  d.questions.forEach(q => {
-    const cid = q.category_id || 'lain';
-    (qsByCat[cid] = qsByCat[cid] || []).push(q);
-  });
-  const catAgg = Object.keys(qsByCat).filter(cid => {
-    return qsByCat[cid].some(q => members.some(m => scoreKey[m.examiner_id + '|' + q.id]));
-  });
-  const catRows = catAgg.map(cid => {
-    const c = catById[cid];
-    const cells = members.map(m => {
-      const items = qsByCat[cid];
-      let wsum = 0, vsx = 0, n = 0;
-      items.forEach(q => {
-        const sc = scoreKey[m.examiner_id + '|' + q.id];
-        if (sc && typeof sc.score === 'number') {
-          const w = (q.weight > 0 ? q.weight : 0) || 1;
-          wsum += w; vsx += sc.score * w; n++;
-        }
-      });
-      return '<td class="td-num">' + (n ? Math.round((vsx / wsum) * 100) / 100 : '—') + '</td>';
-    }).join('');
-    return '<tr><td>' + esc(c ? (c.code + ' — ' + c.name) : 'Lainnya') + '</td>' + cells + '</tr>';
-  }).join('');
-
-  const qRows = [];
-  d.questions.forEach(q => {
-    const any = members.some(m => scoreKey[m.examiner_id + '|' + q.id]);
-    if (!any) return;
-    const cells = members.map(m => {
-      const sc = scoreKey[m.examiner_id + '|' + q.id];
-      return '<td class="td-num">' + (sc && typeof sc.score === 'number' ? esc(String(sc.score)) : '—') + '</td>';
-    }).join('');
-    qRows.push('<tr><td><span class="chip">' + esc(q.code || q.category) + '</span> ' + esc(q.text.slice(0, 90)) + '</td>' + cells + '</tr>');
-  });
-
-  openModal({
-    title: 'Rekap Penilaian Wawancara — ' + r.applicant_name,
-    wide: true,
-    body:
-      '<div class="detail-meta">' +
-        '<p><span>Pelamar:</span> ' + esc(r.applicant_name) + ' (@' + esc(r.applicant_username) + ')</p>' +
-        '<p><span>Unit:</span> ' + esc(r.unit_name || '—') + ' · <span style="padding-left:0">Profesi:</span> ' + esc(r.profesi || '—') + '</p>' +
-        '<p><span>Formasi:</span> ' + esc(r.nama_formasi || '—') + (r.kode_formasi ? ' (' + esc(r.kode_formasi) + ')' : '') + '</p>' +
-        '<p><span>Nilai akhir:</span> Total <b>' + (r.total != null ? r.total : '—') + '</b> · ' +
-        'Rata-rata <b>' + (r.average != null ? r.average : '—') + '</b> · Status ' + rkStatusBadge(r) + '</p>' +
-      '</div>' +
-      '<h4 class="card-title" style="margin-top:14px">Nilai per Pewawancara</h4>' +
-      '<div class="table-wrap"><table class="table">' +
-      '<thead><tr><th>No</th><th>Pewawancara</th><th>Status</th><th class="th-num">Nilai Akhir</th>' +
-      '<th>Rekomendasi</th><th>Difinalisasi</th><th style="width:150px">Aksi</th></tr></thead>' +
-      '<tbody>' + sumRows + '</tbody></table></div>' +
-      (catRows
-        ? '<h4 class="card-title" style="margin-top:16px">Nilai per Kategori</h4>' +
-          '<div class="table-wrap"><table class="table">' +
-          '<thead><tr><th>Kategori</th>' + members.map((m, i) => '<th class="th-num">' + esc('P' + (i + 1)) + '</th>').join('') + '</tr></thead>' +
-          '<tbody>' + catRows + '</tbody></table></div>'
-        : '') +
-      (qRows.length
-        ? '<h4 class="card-title" style="margin-top:16px">Nilai per Pertanyaan</h4>' +
-          '<div class="table-wrap" style="max-height:320px;overflow-y:auto"><table class="table">' +
-          '<thead><tr><th>Pertanyaan</th>' + members.map((m, i) => '<th class="th-num">' + esc('P' + (i + 1)) + '</th>').join('') + '</tr></thead>' +
-          '<tbody>' + qRows.join('') + '</tbody></table></div>'
-        : '<p class="muted small" style="margin-top:12px">Belum ada nilai per pertanyaan.</p>') +
-      '<h4 class="card-title" style="margin-top:16px">Catatan Pewawancara</h4>' +
-      members.map((m, i) => {
-        const s = sessByEx[m.examiner_id];
-        return '<p class="small"><b>Pewawancara ' + (i + 1) + ' (' + esc(m.examiner_name || '?') + '):</b> ' +
-          (s && s.notes ? esc(s.notes) : '<i class="muted">belum ada catatan</i>') +
-          (s && s.reopen_count ? ' <span class="badge badge-orange">dibuka kembali ' + s.reopen_count + '× — ' + esc(s.reopen_reason || '') + '</span>' : '') +
-          '</p>';
-      }).join(''),
-    footer:
-      '<button type="button" class="btn btn-outline" id="rk-detail-print">' + icon('download', 14) + ' Cetak (PDF)</button>' +
-      '<button type="button" class="btn btn-primary" data-close>Tutup</button>',
-  });
-
-  $('#rk-detail-print').addEventListener('click', () => printRekapDetail(d));
-  $$('button[data-rk-reopen]', $('#modal-root')).forEach(b =>
-    b.addEventListener('click', () => {
-      const exId = b.dataset.rkReopen;
-      const m = members.find(x => x.examiner_id === exId);
-      openReopenModal(applicantId, exId, m ? m.examiner_name : '?', () => openRekapDetail(applicantId));
-    }));
-}
-
-/* ---------- Buka kembali penilaian (Superadmin, wajib alasan) ---------- */
-function openReopenModal(applicantId, examinerId, examinerName, after) {
-  openModal({
-    title: 'Buka Kembali Penilaian — ' + examinerName,
-    body:
-      '<div class="banner banner-orange">' + icon('x', 14) +
-      ' Membuka kembali mengubah status penilaian menjadi <b>draft</b>: pewawancara dapat mengubah nilainya, ' +
-      'nilai akhir pelamar sementara tidak berlaku hingga final ulang. Seluruh alasan dicatat pada audit log.</div>' +
-      '<div class="field"><label>Alasan Pembukaan <span class="req">*</span></label>' +
-      '<textarea id="ro-reason" rows="3" maxlength="500" placeholder="mis. terdapat kesalahan input nilai, koreksi data, keputusan panitia..."></textarea>' +
-      '<p class="err" id="ro-err"></p></div>',
-    footer:
-      '<button type="button" class="btn btn-ghost" data-close>Batal</button>' +
-      '<button type="button" class="btn btn-primary" id="ro-save">' + icon('check', 16) + ' Buka Kembali</button>',
-  });
-  $('#ro-save').addEventListener('click', async () => {
-    const reason = $('#ro-reason').value.trim();
-    if (reason.length < 5) { $('#ro-err').textContent = 'Alasan wajib diisi (minimal 5 karakter).'; return; }
-    try {
-      await API.reopenSession(applicantId, examinerId, reason);
-      toast('Penilaian dibuka kembali (status draft).', 'success');
-      closeModal();
-      if (after) after(); else renderView();
-    } catch (err) { toast(err.message || 'Gagal membuka penilaian.', 'error'); }
-  });
-}
-
-/* ---------- Ekspor Excel (.xls) ---------- */
-function rekapExcelExport(rows) {
-  const cell = (v) => '<td>' + esc(v == null ? '' : v) + '</td>';
-  const head = '<tr>' + ['No', 'Nama Pelamar', 'Username', 'Formasi', 'Kode Formasi', 'Unit Penempatan', 'Profesi',
-    'Pewawancara 1', 'Nilai P1', 'Pewawancara 2', 'Nilai P2', 'Pewawancara 3', 'Nilai P3',
-    'Total Nilai', 'Rata-rata', 'Status'].map(h => '<th>' + esc(h) + '</th>').join('') + '</tr>';
-  const body = rows.map((r, i) => '<tr>' +
-    cell(i + 1) + cell(r.applicant_name) + cell(r.applicant_username) +
-    cell(r.nama_formasi) + cell(r.kode_formasi) + cell(r.unit_name) + cell(r.profesi) +
-    cell(r.panel[0] ? r.panel[0].examiner_name : '') + cell(r.panel[0] && r.panel[0].session_total != null ? r.panel[0].session_total : '') +
-    cell(r.panel[1] ? r.panel[1].examiner_name : '') + cell(r.panel[1] && r.panel[1].session_total != null ? r.panel[1].session_total : '') +
-    cell(r.panel[2] ? r.panel[2].examiner_name : '') + cell(r.panel[2] && r.panel[2].session_total != null ? r.panel[2].session_total : '') +
-    cell(r.total != null ? r.total : '') + cell(r.average != null ? r.average : '') +
-    cell(!r.n_panel ? 'Belum Ditugaskan' : (r.complete ? 'Lengkap' : 'Belum Lengkap')) +
-    '</tr>').join('');
-  const html = '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="UTF-8">' +
-    '<style>table{border-collapse:collapse}th,td{border:1px solid #333;padding:4px 8px;font-family:Arial;font-size:11pt}' +
-    'th{background:#0B2447;color:#fff}</style></head><body>' +
-    '<h3>Rekapitulasi Penilaian Wawancara — TEST-INT</h3>' +
-    '<p>Dicetak: ' + fmtDate(nowISO()) + ' · ' + rows.length + ' pelamar</p>' +
-    '<table>' + head + body + '</table></body></html>';
-  const stamp = new Date().toISOString().slice(0, 10);
-  downloadFile('rekap-penilaian-wawancara-' + stamp + '.xls', html, 'application/vnd.ms-excel;charset=utf-8');
-  toast('Rekapitulasi diekspor ke Excel (.xls).', 'success');
-}
-
-/* ---------- Cetak / PDF (via dialog cetak browser) ---------- */
-function printWindowHTML(docTitle, bodyHTML) {
-  const w = window.open('', '_blank', 'width=980,height=720');
-  if (!w) { toast('Popup diblokir browser. Izinkan popup untuk mencetak.', 'error'); return; }
-  w.document.write(
-    '<!DOCTYPE html><html lang="id"><head><meta charset="UTF-8"><title>' + esc(docTitle) + '</title>' +
-    '<style>' +
-    'body{font-family:Arial,Helvetica,sans-serif;color:#111;margin:24px;font-size:12px}' +
-    'h1{font-size:18px;color:#0B2447;margin:0 0 2px}' +
-    'h2{font-size:14px;color:#0B2447;margin:18px 0 6px;border-bottom:2px solid #0B2447;padding-bottom:4px}' +
-    '.head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:3px solid #0B2447;padding-bottom:10px;margin-bottom:14px}' +
-    '.meta{color:#555;font-size:11px;text-align:right}' +
-    'table{width:100%;border-collapse:collapse;margin:8px 0 14px}' +
-    'th,td{border:1px solid #999;padding:5px 7px;text-align:left;vertical-align:top}' +
-    'th{background:#E8EEF7;color:#0B2447;font-size:11px}' +
-    '.num{text-align:right;white-space:nowrap}' +
-    '.badge{display:inline-block;border:1px solid #999;border-radius:8px;padding:1px 8px;font-size:10px}' +
-    '.b-green{background:#D9F3E5;border-color:#2FA97C}.b-orange{background:#FDECD2;border-color:#D98E2B}' +
-    '.b-gray{background:#EEE}.foot{margin-top:26px;color:#555;font-size:10px}' +
-    '.ttd{margin-top:40px;display:flex;justify-content:space-between}' +
-    '.ttd div{text-align:center;font-size:11px}' +
-    '@media print{.noprint{display:none}}' +
-    '</style></head><body>' + bodyHTML +
-    '<div class="foot">Dicetak dari TEST-INT pada ' + esc(fmtDate(nowISO())) +
-    ' — dokumen dihasilkan otomatis dari database penilaian wawancara.</div>' +
-    '<script>window.onload=function(){window.print()}</scr' + 'ipt>' +
-    '</body></html>');
-  w.document.close();
-}
-
-function printRekapHTML(rows) {
-  const head = '<tr><th>No</th><th>Pelamar</th><th>Formasi</th><th>Unit</th>' +
-    ['1', '2', '3'].map(i => '<th>Pewawancara ' + i + '</th>').join('') +
-    '<th class="num">Total</th><th class="num">Rata-rata</th><th>Status</th></tr>';
-  const body = rows.map((r, i) => {
-    const mcell = (m) => m
-      ? esc(m.examiner_name || '?') +
-        '<div><b>' + (m.session_total != null ? m.session_total : '-') + '</b> <span class="badge ' +
-        (m.session_status === 'final' ? 'b-green' : m.session_status === 'draft' ? 'b-orange' : 'b-gray') + '">' +
-        (m.session_status === 'final' ? 'final' : m.session_status === 'draft' ? 'draft' : 'belum') + '</span></div>'
-      : '<span>—</span>';
-    return '<tr><td>' + (i + 1) + '</td><td>' + esc(r.applicant_name) +
-      '<div style="color:#666">@' + esc(r.applicant_username) + '</div></td>' +
-      '<td>' + esc(r.nama_formasi || '-') + (r.profesi ? '<div style="color:#666">' + esc(r.profesi) + '</div>' : '') + '</td>' +
-      '<td>' + esc(r.unit_name || '-') + '</td>' +
-      '<td>' + mcell(r.panel[0]) + '</td><td>' + mcell(r.panel[1]) + '</td><td>' + mcell(r.panel[2]) + '</td>' +
-      '<td class="num"><b>' + (r.total != null ? r.total : '-') + '</b></td>' +
-      '<td class="num"><b>' + (r.average != null ? r.average : '-') + '</b></td>' +
-      '<td><span class="badge ' + (r.complete ? 'b-green' : 'b-orange') + '">' +
-      (!r.n_panel ? 'belum ditugaskan' : r.complete ? 'Lengkap' : 'Belum Lengkap') + '</span></td></tr>';
-  }).join('');
-  printWindowHTML('Rekapitulasi Penilaian Wawancara',
-    '<div class="head"><div><h1>TEST-INT — Rekapitulasi Penilaian Wawancara</h1>' +
-    '<div>Sistem Tes Wawancara Multi-Pewawancara</div></div>' +
-    '<div class="meta">Dicetak: ' + esc(fmtDate(nowISO())) + '<br>Jumlah pelamar: ' + rows.length + '</div></div>' +
-    '<table>' + head + body + '</table>');
-}
-
-async function printRekapDetail(d) {
-  try {
-    const r = d.rekap;
-    const sessByEx = {};
-    d.sessions.forEach(s => { sessByEx[s.examiner_id] = s; });
-    const scoreKey = {};
-    d.scores.forEach(s => { scoreKey[s.examiner_id + '|' + s.question_id] = s; });
-    const members = r.panel;
-    const catById = {};
-    d.categories.forEach(c => { catById[c.id] = c; });
-
-    const qsByCat = {};
-    d.questions.forEach(q => {
-      const cid = q.category_id || 'lain';
-      (qsByCat[cid] = qsByCat[cid] || []).push(q);
-    });
-    const catBlocks = Object.keys(qsByCat).map(cid => {
-      const c = catById[cid];
-      const qRows = qsByCat[cid].map(q => {
-        const any = members.some(m => scoreKey[m.examiner_id + '|' + q.id]);
-        if (!any) return '';
-        const cells = members.map(m => {
-          const sc = scoreKey[m.examiner_id + '|' + q.id];
-          return '<td class="num">' + (sc && typeof sc.score === 'number' ? sc.score : '-') + '</td>';
-        }).join('');
-        return '<tr><td>' + esc((q.code ? q.code + ' — ' : '') + q.text.slice(0, 100)) +
-          (q.weight ? ' <span style="color:#666">(bobot ' + q.weight + ')</span>' : '') + '</td>' + cells + '</tr>';
-      }).join('');
-      if (!qRows) return '';
-      return '<h2>' + esc(c ? c.code + ' — ' + c.name : 'Lainnya') + '</h2>' +
-        '<table><thead><tr><th>Pertanyaan</th>' +
-        members.map((m, i) => '<th>P' + (i + 1) + ' — ' + esc(m.examiner_name || '?') + '</th>').join('') +
-        '</tr></thead><tbody>' + qRows + '</tbody></table>';
-    }).join('');
-
-    const sumRows = members.map((m, i) => {
-      const s = sessByEx[m.examiner_id];
-      return '<tr><td>Pewawancara ' + (i + 1) + '</td><td>' + esc(m.examiner_name || '?') + '</td>' +
-        '<td>' + (s && s.status === 'final' ? 'Final' : (s ? 'Draft' : 'Belum')) + '</td>' +
-        '<td class="num">' + (s && s.total_score != null ? s.total_score : '-') + '</td>' +
-        '<td>' + (s && s.recommendation ? (s.recommendation === 'lulus' ? 'Lulus' : 'Tidak Lulus') : '-') + '</td>' +
-        '<td>' + (s && s.finalized_at ? fmtDate(s.finalized_at) : '-') + '</td></tr>';
-    }).join('');
-
-    printWindowHTML('Hasil Penilaian Wawancara — ' + r.applicant_name,
-      '<div class="head"><div><h1>TEST-INT — Hasil Penilaian Wawancara</h1>' +
-      '<div>' + esc(r.applicant_name) + ' (@' + esc(r.applicant_username) + ')' +
-      (r.nama_formasi ? ' · ' + esc(r.nama_formasi) : '') +
-      (r.unit_name ? ' · ' + esc(r.unit_name) : '') +
-      (r.profesi ? ' · ' + esc(r.profesi) : '') + '</div></div>' +
-      '<div class="meta">Total: <b>' + (r.total != null ? r.total : '-') + '</b><br>' +
-      'Rata-rata: <b>' + (r.average != null ? r.average : '-') + '</b><br>' +
-      'Status: ' + (!r.n_panel ? 'belum ditugaskan' : r.complete ? 'Lengkap' : 'Belum Lengkap') + '</div></div>' +
-      '<h2>Nilai per Pewawancara</h2>' +
-      '<table><thead><tr><th>No</th><th>Nama</th><th>Status</th><th class="num">Nilai Akhir</th>' +
-      '<th>Rekomendasi</th><th>Difinalisasi</th></tr></thead><tbody>' + sumRows + '</tbody></table>' +
-      catBlocks +
-      '<div class="ttd">' +
-      '<div>Mengetahui,<br><br><br><b>Superadmin TEST-INT</b></div>' +
-      '<div>Panitia Wawancara,<br><br><br><b>(_____________________)</b></div>' +
-      '</div>');
-  } catch (err) { toast(err.message || 'Gagal mencetak detail.', 'error'); }
-}
-
 
 function openModal({ title, body, footer, wide, cls }) {
   const root = $('#modal-root');

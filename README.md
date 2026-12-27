@@ -17,9 +17,7 @@ hanya menyimpan sesi login di `localStorage`.
 | `style.css` | Seluruh styling (navy + putih + aksen hijau/oranye, responsif) |
 | `script.js` | Seluruh logika: modul `NeonDB` (koneksi + skema otomatis), `API` berbasis SQL, auth, router, semua view |
 | `vendor/neon-serverless.mjs` | Driver resmi `@neondatabase/serverless` (bundle ESM, di-vendor agar tidak bergantung CDN) |
-| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `question_categories`, `assignments`, `results`, `interviewer_panel`, `interview_sessions`, `interview_scores`, `units`, `examiner_unit_assignments`, `applicant_unit_assignments`, `applicant_profiles`, `audit_log`, `sessions`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
-| `migrations/001_penilaian_multi_pewawancara.sql` | Migrasi database modul penilaian multi-pewawancara + master kategori/pertanyaan (idempoten, aman dijalankan berulang) |
-| `migrations/002_rls_policies.sql` | Kebijakan Row Level Security pada tabel penilaian (lapisan pertahanan kedua) |
+| `schema.sql` | Struktur tabel di schema `testint` (`users`, `questions`, `assignments`, `results`, `units`, `examiner_unit_assignments`, `applicant_unit_assignments`, `applicant_profiles`, `audit_log`, `sessions`) — dibuat otomatis oleh aplikasi; file ini untuk dokumentasi/setup manual |
 | `README.md` | Dokumen ini |
 
 ## Cara Menjalankan (Lokal)
@@ -111,9 +109,87 @@ mode offline, agar data selalu konsisten dengan Neon.
   **Pengaturan Pewawancara** (penugasan per unit formasi), **Distribusi
   Pelamar** (penempatan individual & massal per unit formasi), **Profil
   Pelamar** (tambah/edit/hapus profil, unggah & ganti pasfoto 4×6, pratinjau
-  sebelum simpan, pencarian & filter), **Data Peserta** (foto profil tampil
+  sebelum simpan, pencarian & filter, **Upload Massal CSV**, **Foto Massal
+  ZIP**), **Data Peserta** (foto profil tampil
   penuh), **Hasil Wawancara** (detail & hapus), dan **Ekspor Data** (JSON
   backup + CSV users/questions/results).
+
+## Upload Massal Profil Pelamar (CSV) & Foto Massal (ZIP) — Superadmin
+
+Tombol **Upload Massal CSV** dan **Foto Massal (ZIP)** berdampingan dengan
+"Tambah Profil" di halaman Profil Pelamar.
+
+- **Template CSV resmi 30 kolom** (dapat diunduh dari wizard; NIK/HP/registrasi
+  sebagai teks — nol di depan utuh; tanggal `YYYY-MM-DD`; nilai
+  jenis_kelamin/agama/status_perkawinan/pendidikan_terakhir/jenis_tenaga harus
+  sesuai pilihan form; `unit_penempatan` harus ada di master unit aktif).
+- **Pratinjau & validasi dua lapis** sebelum ada data disimpan: frontend
+  memeriksa format berkas + aturan isian; lapisan API membaca ulang keadaan
+  database (profil existing, username, master unit) sebagai otoritas akhir.
+- **Deteksi duplikat**: NIK (utama) atau nomor registrasi (cadangan) terhadap
+  data yang sudah ada, dan duplikat di dalam berkas (selalu dilewati).
+- **Kebijakan duplikat**: *Lewati* (data lama tidak disentuh) atau *Perbarui*
+  (biodata diperbarui; **foto tidak pernah disentuh** oleh impor).
+- **Impor atomik per baris** (satu statement SQL per baris): akun peserta baru
+  (username dari nomor registrasi + sandi sementara) + profil + penempatan unit
+  dibuat sekaligus atau tidak sama sekali; satu catatan audit batch
+  (`applicant_import`) berisi ringkasan.
+- **Laporan hasil** dapat diunduh: laporan lengkap (nomor baris + hasil +
+  keterangan), daftar data gagal (alasan per baris), dan daftar **akun baru**
+  (username + sandi sementara untuk dibagikan ke pelamar).
+- **Foto Massal (ZIP)**: pasfoto dinamai **nomor registrasi**; kecocokan
+  dibandingkan dengan data profil terkini; berkas tak dikenal tidak pernah
+  dipasangkan ke pelamar lain; foto lama hanya diganti setelah Superadmin
+  mencentang izin ganti dan mengonfirmasi; foto dipotong rasio 4×6 memakai
+  fungsi yang sama dengan unggah manual.
+
+
+## Penilaian Wawancara V2 — Instrumen Baku 25 Soal, Skala 10-100
+
+### Instrumen (standardisasi)
+- **25 pertanyaan baku** dalam 5 kelompok sistematis umum → spesifik:
+  **A.** Aspek Umum dan Motivasi (1-5) · **B.** Integritas, Etika, dan Profesionalisme (6-10) ·
+  **C.** Kompetensi Interpersonal dan Pelayanan Publik (11-15) · **D.** Kompetensi Teknis dan
+  Pelaksanaan Pekerjaan (16-20) · **E.** Kompetensi Spesifik dan Kesiapan Penugasan (21-25).
+- Setiap soal memiliki **rubrik penilaian spesifik 5 rentang** (10-29 Sangat Kurang · 30-49 Kurang ·
+  50-69 Cukup · 70-89 Baik · 90-100 Sangat Baik) dengan indikator kualitas jawaban per soal.
+- Instrumen **tidak di-CRUD lewat aplikasi** (baku). Menu "Instrumen Wawancara" bersifat baca-saja
+  untuk semua role.
+- Dasar penyusunan (sintesis pedoman resmi — **bukan** format baku nasional): UU No. 17/2023 tentang
+  Kesehatan; Permenkes 36/2012 (Hak dan Kewajiban Pasien); Permenkes 24/2022 (Rekam Medis);
+  Permenkes 35/2016 (Peningkatan Mutu Pelayanan Kesehatan); Permenkes 34/2022 (Akreditasi
+  Puskesmas/Klinik/Lab/UTD); Permenkes 30/2019 (Akreditasi RS — keselamatan pasien);
+  KMK HK.01.07/MENKES/425/2020 (Standar Kompetensi Perawat Indonesia); kerangka subtes seleksi
+  PPPK (kompetensi teknis/manajerial/sosial kultural — Kementerian PANRB); praktik wawancara
+  rekrutmen tenaga kesehatan (PPNI, fasilitas pemerintah).
+
+### Skala & perhitungan
+- Setiap pertanyaan dinilai **satu nilai pilihan 10, 20, 30, ..., 100** (tidak ada input bebas 1-5/0-100);
+  kategori tampil otomatis saat nilai dipilih.
+- Total nilai: min 250, maks 2.500. **Nilai akhir = total ÷ 25** (min 10, maks 100), dibulatkan 2 desimal,
+  selalu dihitung ulang dari data yang tersimpan di database.
+- Progres `n/25` tampil selama penilaian; nilai akhir hanya sah setelah **25/25 dinilai** dan **difinalisasi**.
+- Penilaian per pewawancara **independen** (dipisah per ID pewawancara); tidak saling menimpa.
+
+### Menu
+- **Penilaian Wawancara** (pewawancara & superadmin) — pusat TUNGGAL: daftar peserta tanggung jawab,
+  identitas & formasi, seluruh 25 soal + rubrik, pilihan nilai 10-100, kategori otomatis, progres,
+  total & rata-rata sementara, simpan, finalisasi. Superadmin dapat mengoreksi (audit log) dan membuka
+  finalisasi.
+- **Peserta Tes** (pewawancara) — baca-saja: daftar peserta, identitas, formasi, status penilaian.
+  Tidak ada pertanyaan/form nilai/finalisasi di menu ini.
+- **Hasil & Rekapitulasi** (superadmin) — rekap per (peserta × pewawancara), detail per soal + kategori,
+  buka finalisasi, ekspor rekapitulasi (rekap + detail CSV).
+- **Hasil Wawancara** (peserta) — hanya penilaian final: nilai akhir, kategori, catatan.
+
+### Database (perubahan)
+- Tabel baru `testint.interview_scores` (UNIQUE peserta×pewawancara×soal, CHECK 10..100) dan
+  `testint.interview_assessments` (status draft/final, catatan, waktu finalisasi).
+- Migrasi idempoten saat koneksi: master `questions` diganti menjadi tepat 25 soal v2 (iw-01..iw-25);
+  **tabel `results` (hasil lama) tidak disentuh** — tetap tersimpan sebagai arsip historis dan dapat
+  diekspor dari menu Ekspor Data.
+
+---
 
 ## Menu Profil Pelamar (Pewawancara & Superadmin)
 
@@ -226,101 +302,6 @@ tidak dapat dipalsukan dengan mengedit localStorage; logout menghapus sesi.
 - Foto profil disimpan sebagai data URL (kolom `photo` TEXT) — praktis untuk
   demo; untuk produksi sebaiknya disimpan di object storage dan database hanya
   menyimpan URL-nya.
-
-## Penilaian Wawancara Multi-Pewawancara (modul utama)
-
-Setiap pelamar dinilai secara **independen oleh maksimal 3 pewawancara**. Data
-penilaian ketiga pewawancara tersimpan terpisah dan tidak saling terlihat.
-
-### Alur singkat
-
-1. **Superadmin** menetapkan panel melalui menu **Panel Wawancara**: pilih
-   maksimal 3 pewawancara untuk setiap pelamar (batas dijaga trigger database
-   `trg_panel_max3`; pewawancara juga wajib memiliki penugasan unit aktif).
-2. Setiap **pewawancara** membuka menu **Penilaian Wawancara**: hanya pelamar
-   yang ditugaskan kepadanya yang tampil. Form menampilkan seluruh pertanyaan
-   aktif dikelompokkan per kategori, lengkap dengan indikator, bobot, rentang
-   skor, kolom nilai, dan kolom catatan per pertanyaan.
-3. Tombol **Simpan Sementara** (plus autosave berkala) menyimpan draft — nilai
-   dapat dilanjutkan kapan saja tanpa duplikasi (`UNIQUE(applicant_id,
-   examiner_id, question_id)` + upsert). Tombol **Finalisasi** mengunci
-   penilaian: semua pertanyaan wajib bernilai dan rekomendasi wajib dipilih.
-4. Sistem menghitung otomatis: **nilai akhir pewawancara** = Σ(nilai × bobot) ÷
-   Σ(bobot) (bobot seragam = rata-rata), **total** = P1+P2+P3, dan **rata-rata**
-   = total ÷ 3 — ditetapkan hanya setelah ketiga pewawancara final; pewawancara
-   yang belum menilai tidak dianggap nol (status rekap "Belum Lengkap").
-5. Setelah lengkap, hasil gabungan ditulis otomatis ke tabel `results`
-   sehingga **Hasil Wawancara peserta**, **Data Peserta**, dan status
-   pelaksanaan di modul lama tetap berfungsi tanpa duplikasi data.
-
-### Privasi antar-pewawancara
-
-- Nilai, catatan, rekomendasi, dan total milik pewawancara lain **tidak pernah
-  dikirim** ke halaman pewawancara — `API.getScoringData` hanya mengembalikan
-  sesi & skor milik sesi aktif (identitas diambil dari token sesi di database).
-- Setiap query penilaian pewawancara memvalidasi **di dalam SQL**: keanggotaan
-  panel + penugasan unit aktif + `examiner_id = sesi aktif`; penulisan atas
-  nama pewawancara lain, skor untuk pertanyaan nonaktif, dan nilai di luar
-  rentang ditolak di server.
-- Menu Rekapitulasi, Panel Wawancara, buka-kembali penilaian, dan audit log
-  hanya untuk Superadmin (divalidasi per permintaan, bukan sekadar menu).
-- Keamanan level database: constraint `UNIQUE` anti-duplikat, trigger batas
-  3 pewawancara, FK cascade, dan kebijakan **RLS** (`migrations/002`) untuk
-  deployment dengan role database per-pengguna (pola `auth.uid()` bila
-  dimigrasikan ke Supabase).
-
-### Master Kategori & Pertanyaan (menu Kelola Pertanyaan)
-
-- Dua tab: **Kategori** (kode, nama, deskripsi/tujuan, urutan, aktif/nonaktif —
-  seed 15 kategori KAT-01..KAT-15) dan **Pertanyaan** (kode otomatis Q-0001..,
-  isi pertanyaan, indikator jawaban, bobot, rentang skor minimal–maksimal,
-  urutan ↑/↓, pindah kategori, target profesi "semua" atau profesi tertentu,
-  aktif/nonaktif, serta **tambah beberapa pertanyaan sekaligus** satu baris
-  per pertanyaan).
-- Pertanyaan khusus profesi hanya tampil pada penilaian pelamar dengan profesi
-  yang sesuai; pertanyaan nonaktif tidak muncul pada penilaian baru dan tidak
-  menerima nilai baru (divalidasi di server). Fitur penugasan soal lama tetap
-  berjalan untuk halaman Daftar Pertanyaan peserta.
-
-### Rekapitulasi & Laporan (Superadmin)
-
-- Tabel rekap per pelamar: formasi, unit, **nilai terpisah Pewawancara 1/2/3**,
-  total, rata-rata, status Lengkap/Belum Lengkap/Belum Ditugaskan.
-- Filter unit penempatan, profesi/formasi, status penilaian; pencarian nama.
-- **Ekspor Excel** (.xls) dan **Cetak/PDF** (jendela cetak browser, termasuk
-  cetak per pelamar dengan rincian nilai per kategori per pewawancara).
-- Superadmin dapat **membuka kembali** penilaian final dengan **alasan wajib**
-  (tercatat di kolom `reopened_*` dan audit log); skor pewawancara dipertahankan
-  sebagai draft untuk dikoreksi lalu difinalisasi ulang.
-
-### Wawancara Terpandu — penilaian cepat pilih-opsi (modul penilaian mudah)
-
-Alur menilai yang lebih ringan, diakses dari tombol **Wawancara Terpandu** pada
-menu **Peserta Tes** (atau tombol **Terpandu** pada menu Penilaian Wawancara):
-
-1. **Pilih soal** — preset **Set Inti** (16 soal: 1 soal terbaik per kategori
-   KAT-01..KAT-15 + soal khusus profesi pelamar) atau **Semua Soal Aktif**;
-   boleh juga centang sendiri. Urutan sesi disusun mengalir dalam 6 tahap:
-   Pembukaan → Motivasi/Komunikasi → Kompetensi Profesi → Pemecahan Masalah →
-   Sikap Kerja → Penutup.
-2. **Sesi terpandu** — satu pertanyaan per layar beserta indikator jawaban;
-   pewawancara cukup memilih **1 dari 5 opsi rubrik** (Sangat Baik 95, Baik 85,
-   Cukup 75, Kurang 65, Sangat Kurang 50 — deskripsi opsi disesuaikan indikator
-   tiap soal, tersimpan di kolom `questions.rubric_options` dan dibuat oleh
-   `migrations/003_rubric_terpandu.sql`). Nilai ditetapkan otomatis dan
-   **tersimpan otomatis** (debounce 1,2 detik, indikator "Tersimpan HH:MM").
-3. **Ringkasan & finalisasi** — subtotal per kategori, nilai akhir pratinjau,
-   rekomendasi disarankan otomatis (≥ 75 → Lulus, tetap bisa diubah), daftar
-   soal yang belum bernilai dapat diisi langsung dari halaman ringkasan, lalu
-   **Simpan Sementara** atau **Finalisasi** (konfirmasi + kunci).
-- Penyimpanan memakai `saveScoreDraft` / `finalizeSession` yang sama dengan
-  form klasik → tabel, anti-duplikasi, audit log, dan sinkronisasi hasil
-  identik. Finalisasi kini menerima **set soal pilihan pewawancara** (minimal
-  1 soal bernilai); total dihitung dari soal yang dinilai, sehingga form
-  klasik (wajib semua soal) dan mode terpandu (boleh set inti) bisa
-  dipakai bergantian oleh pewawancara yang berbeda.
-- Rubrik juga tersedia untuk **penilaian final (read-only)** dan tampilan
-  ponsel (tanpa scroll horizontal pada lebar 390 px).
 
 ## Deploy ke GitHub Pages
 
