@@ -320,12 +320,17 @@ const DDL_STATEMENTS = [
 )`,
 
   // ==================== PENILAIAN WAWANCARA (instrumen v2, skala 10-100) ====================
-  // Satu baris per (peserta, pewawancara, pertanyaan): nilai individual setiap
-  // pertanyaan, tersimpan berdasarkan ID peserta + ID pewawancara + ID pertanyaan.
-  // UNIQUE tiga kolom mencegah duplikasi penilaian; penilaian antarpewawancara
-  // tetap independen karena pewawancara adalah bagian dari kunci. CHECK memaksa
-  // hanya nilai 10..100 yang dapat masuk database (server-side hard validation).
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_scores (
+  // NAMA TABEL: wawancara_scores / wawancara_assessments — SENGAJA berbeda dari
+  // tabel warisan platform lama (interview_scores berbasis session_id/applicant_id
+  // yang sudah berisi data historis, interview_sessions, interviewer_panel, dst.)
+  // agar dua sistem dapat hidup berdampingan pada schema testint yang sama tanpa
+  // saling menyentuh data. Satu baris per (peserta, pewawancara, pertanyaan):
+  // nilai individual setiap pertanyaan, tersimpan berdasarkan ID peserta +
+  // ID pewawancara + ID pertanyaan. UNIQUE tiga kolom mencegah duplikasi
+  // penilaian; penilaian antarpewawancara tetap independen karena pewawancara
+  // adalah bagian dari kunci. CHECK memaksa hanya nilai 10..100 yang dapat
+  // masuk database (server-side hard validation).
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.wawancara_scores (
   id TEXT PRIMARY KEY,
   participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
   interviewer_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
@@ -339,7 +344,7 @@ const DDL_STATEMENTS = [
   // Satu baris per (peserta, pewawancara): status penilaian (draft/final),
   // waktu finalisasi, dan catatan pewawancara. Finalisasi hanya sah bila
   // seluruh 25 pertanyaan telah bernilai (divalidasi di lapisan API).
-  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.interview_assessments (
+  `CREATE TABLE IF NOT EXISTS ${DB_SCHEMA}.wawancara_assessments (
   id TEXT PRIMARY KEY,
   participant_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
   interviewer_id TEXT NOT NULL REFERENCES ${DB_SCHEMA}.users(id) ON DELETE CASCADE,
@@ -358,9 +363,9 @@ const DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS ti_aprof_applicant ON ${DB_SCHEMA}.applicant_profiles(applicant_id)`,
   `CREATE INDEX IF NOT EXISTS ti_aprof_formasi ON ${DB_SCHEMA}.applicant_profiles(kode_formasi)`,
   `CREATE INDEX IF NOT EXISTS ti_audit_time ON ${DB_SCHEMA}.audit_log(created_at DESC)`,
-  `CREATE INDEX IF NOT EXISTS ti_iscore_pq ON ${DB_SCHEMA}.interview_scores(participant_id, interviewer_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_iscore_q ON ${DB_SCHEMA}.interview_scores(question_id)`,
-  `CREATE INDEX IF NOT EXISTS ti_iasmt_pq ON ${DB_SCHEMA}.interview_assessments(participant_id, interviewer_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_wscore_pi ON ${DB_SCHEMA}.wawancara_scores(participant_id, interviewer_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_wscore_q ON ${DB_SCHEMA}.wawancara_scores(question_id)`,
+  `CREATE INDEX IF NOT EXISTS ti_wasmt_pi ON ${DB_SCHEMA}.wawancara_assessments(participant_id, interviewer_id)`,
 ];
 
 // Tanggal relatif (ISO) untuk data dummy
@@ -866,8 +871,27 @@ const NeonDB = {
 // ID dummy deterministik + ON CONFLICT DO NOTHING → aman dari double-seed.
 NeonDB.ensureSchemaAndSeed = async function () {
   const T = DB_SCHEMA + '.';
+  // DDL pernyataan-demi-pernyataan dengan isolasi kegagalan: satu pernyataan
+  // yang gagal (mis. indeks pada tabel warisan milik modul lain) TIDAK
+  // mematikan seluruh koneksi — aplikasi tetap hidup selama tabel inti siap.
+  let ddlErr = null;
   for (const stmt of DDL_STATEMENTS) {
-    await this.query(stmt);
+    try {
+      await this.query(stmt);
+    } catch (e) {
+      console.warn('[DDL] dilewati:', (e && e.message || e));
+      if (!ddlErr) ddlErr = e;
+    }
+  }
+  const wajib = ['users', 'questions', 'wawancara_scores', 'wawancara_assessments'];
+  for (const t of wajib) {
+    const r = await this.query(
+      "SELECT count(*)::int AS n FROM information_schema.tables " +
+      "WHERE table_schema = $1 AND table_name = $2", [DB_SCHEMA, t]);
+    if (!r.rows[0].n) {
+      throw new Error('Tabel inti ' + t + ' gagal disiapkan: ' +
+        (ddlErr && ddlErr.message ? ddlErr.message : 'sebab tidak diketahui'));
+    }
   }
 
   // Unit formasi + contoh penugasan awal (idempoten; seed hanya bila tabel
@@ -890,23 +914,24 @@ NeonDB.ensureSchemaAndSeed = async function () {
     })));
   await this.query(insUsers.text, insUsers.params);
 
-  // Migrasi instrumen wawancara v2: pastikan TEPAT 25 pertanyaan instrumen
-  // baru aktif. Pertanyaan lama (q-1..q-10) dihapus dari master; data hasil
-  // lama pada tabel results (JSONB skor berdasarkan id soal lama) TIDAK
-  // disentuh dan tetap tersimpan sebagai data historis. Migrasi idempoten:
-  // bila 25 soal v2 sudah lengkap, master tidak diubah.
+  // Migrasi instrumen wawancara v2 — TANPA DELETE: tabel questions pada
+  // database produksi dapat memuat soal warisan yang masih dirujuk FOREIGN KEY
+  // oleh tabel skor warisan (ON DELETE CASCADE — menghapus soal akan ikut
+  // menghapus data historis). Soal v2 (iw-01..iw-25) disisipkan dengan
+  // upsert idempoten; aplikasi hanya membaca soal instrumen v2 (lihat
+  // listQuestions). Soal warisan tetap tersimpan utuh.
   const nIW = (await this.query(
-    'SELECT count(*)::int AS n FROM ' + T + 'questions WHERE id IN (' +
-    INSTRUMEN_25.map((_, i) => '$' + (i + 1)).join(',') + ')',
-    INSTRUMEN_25.map(x => x.id))).rows[0].n;
+    "SELECT count(*)::int AS n FROM " + T + "questions WHERE id LIKE 'iw-%'")).rows[0].n;
   if (nIW !== INSTRUMEN_25.length) {
-    await this.query('DELETE FROM ' + T + 'questions');
-    const insQ = multiInsert('questions', ['id', 'text', 'category', 'created_at'], [],
-      INSTRUMEN_25.map((x, i) => ({
-        id: x.id, text: x.teks, category: INSTRUMEN_KELOMPOK[x.kelompok].replace(/^[A-E]\. /, ''),
-        created_at: daysAgo(0, 15 * 24 - (i + 1) * 3),
-      })));
-    await this.query(insQ.text, insQ.params);
+    for (let i = 0; i < INSTRUMEN_25.length; i++) {
+      const x = INSTRUMEN_25[i];
+      await this.query(
+        'INSERT INTO ' + T + 'questions (id, text, category, created_at) ' +
+        'VALUES ($1,$2,$3,$4) ' +
+        'ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text, category = EXCLUDED.category',
+        [x.id, x.teks, INSTRUMEN_KELOMPOK[x.kelompok].replace(/^[A-E]\. /, ''),
+         daysAgo(0, 15 * 24 - (i + 1) * 3)]);
+    }
   }
 
   const insA = multiInsert('assignments',
@@ -1217,8 +1242,12 @@ const API = {
 
   /* QUESTIONS */
   async listQuestions() {
+    // Hanya instrumen v2 (iw-01..iw-25) yang dianggap AKTIF. Soal warisan
+    // platform lama yang masih ada di tabel questions (tidak boleh dihapus
+    // karena dirujuk FK oleh data historis) tidak ikut ditampilkan.
     const res = await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.questions ORDER BY created_at, id');
+      "SELECT id, text, category, created_at FROM " + DB_SCHEMA + ".questions " +
+      "WHERE id LIKE 'iw-%' ORDER BY id");
     return res.rows.map(mapQuestion);
   },
 
@@ -1226,7 +1255,7 @@ const API = {
      Instrumen BAKU 25 soal (5 kelompok A-E) — tidak di-CRUD lewat aplikasi agar
      terstandarisasi. Rubrik spesifik per soal berasal dari konstanta INSTRUMEN_25.
      Penilaian tersimpan per (peserta, pewawancara, pertanyaan) pada
-     interview_scores: UNIQUE tiga kolom mencegah duplikasi, CHECK 10..100
+     wawancara_scores: UNIQUE tiga kolom mencegah duplikasi, CHECK 10..100
      menolak nilai di luar rentang di level database, dan setiap pewawancara
      memiliki penilaian yang independen. Nilai akhir = total / 25, selalu
      dihitung ulang dari data yang tersimpan di database. Finalisasi hanya sah
@@ -1258,7 +1287,7 @@ const API = {
   /* Muat baris penilaian (peserta × pewawancara) — null bila belum ada */
   async _getAssessmentRow(participant_id, interviewer_id) {
     const res = await NeonDB.query(
-      'SELECT * FROM ' + DB_SCHEMA + '.interview_assessments ' +
+      'SELECT * FROM ' + DB_SCHEMA + '.wawancara_assessments ' +
       'WHERE participant_id = $1 AND interviewer_id = $2 LIMIT 1',
       [participant_id, interviewer_id]);
     return res.rows[0] || null;
@@ -1269,7 +1298,7 @@ const API = {
     const res = await NeonDB.query(
       'SELECT count(*)::int AS n, COALESCE(sum(score),0)::int AS total, ' +
       'COALESCE(ROUND(avg(score)::numeric, 2), 0)::float8 AS avg ' +
-      'FROM ' + DB_SCHEMA + '.interview_scores ' +
+      'FROM ' + DB_SCHEMA + '.wawancara_scores ' +
       'WHERE participant_id = $1 AND interviewer_id = $2',
       [participant_id, interviewer_id]);
     const r = res.rows[0];
@@ -1295,9 +1324,9 @@ const API = {
       'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.biodata_completed, ' +
       'aua.unit_id, un.name AS unit_name, ap.nama_formasi, ap.kode_formasi, ' +
       'a.scheduled_at, ' +
-      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.wawancara_scores s ' +
       'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0) AS n_dinilai, ' +
-      'COALESCE((SELECT sum(s.score) FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'COALESCE((SELECT sum(s.score) FROM ' + DB_SCHEMA + '.wawancara_scores s ' +
       'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0)::int AS total_nilai, ' +
       'asm.status AS status_penilaian, asm.finalized_at ' +
       'FROM ' + DB_SCHEMA + '.users us ' +
@@ -1305,7 +1334,7 @@ const API = {
       'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.applicant_profiles ap ON ap.applicant_id = us.id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments asm ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.wawancara_assessments asm ' +
       'ON asm.participant_id = us.id AND asm.interviewer_id = $1 ' +
       "WHERE us.role = 'peserta' " + where +
       ' ORDER BY us.name', params);
@@ -1344,10 +1373,10 @@ const API = {
       'count(*)::int AS n_dinilai, sum(s.score)::int AS total_nilai, ' +
       'ROUND(avg(s.score)::numeric, 2)::float8 AS avg_nilai, ' +
       'a.status AS status_penilaian, a.finalized_at, a.updated_at AS last_save, a.notes ' +
-      'FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'FROM ' + DB_SCHEMA + '.wawancara_scores s ' +
       'JOIN ' + DB_SCHEMA + '.users us_p ON us_p.id = s.participant_id ' +
       'JOIN ' + DB_SCHEMA + '.users us_w ON us_w.id = s.interviewer_id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments a ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.wawancara_assessments a ' +
       'ON a.participant_id = s.participant_id AND a.interviewer_id = s.interviewer_id ' +
       where + ' GROUP BY s.participant_id, s.interviewer_id, us_p.name, us_p.username, ' +
       'us_p.photo, us_w.name, a.status, a.finalized_at, a.updated_at, a.notes ' +
@@ -1396,7 +1425,7 @@ const API = {
     const questionsRes = await NeonDB.query(
       'SELECT id, text, category FROM ' + DB_SCHEMA + '.questions ORDER BY id');
     const scoresRes = await NeonDB.query(
-      'SELECT question_id, score FROM ' + DB_SCHEMA + '.interview_scores ' +
+      'SELECT question_id, score FROM ' + DB_SCHEMA + '.wawancara_scores ' +
       'WHERE participant_id = $1 AND interviewer_id = $2',
       [participant_id, interviewer_id]);
     const scores = {};
@@ -1461,7 +1490,7 @@ const API = {
       // Nilai lama dibaca SEBELUM penulisan agar audit log mencatat old → new
       if (pairs.length) {
         const oldRes = await NeonDB.query(
-          'SELECT question_id, score FROM ' + DB_SCHEMA + '.interview_scores ' +
+          'SELECT question_id, score FROM ' + DB_SCHEMA + '.wawancara_scores ' +
           'WHERE participant_id = $1 AND interviewer_id = $2 AND question_id = ANY($3)',
           [participant_id, interviewer_id, pairs.map(([q]) => q)]);
         oldRes.rows.forEach(r => { oldVals[r.question_id] = Number(r.score); });
@@ -1470,7 +1499,7 @@ const API = {
 
     for (const [qid, score] of pairs) {
       await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.interview_scores ' +
+        'INSERT INTO ' + DB_SCHEMA + '.wawancara_scores ' +
         '(id, participant_id, interviewer_id, question_id, score, created_at, updated_at) ' +
         'VALUES ($1,$2,$3,$4,$5,NOW(),NOW()) ' +
         'ON CONFLICT (participant_id, interviewer_id, question_id) DO UPDATE SET ' +
@@ -1479,7 +1508,7 @@ const API = {
     }
     if (!row) {
       await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.interview_assessments ' +
+        'INSERT INTO ' + DB_SCHEMA + '.wawancara_assessments ' +
         '(id, participant_id, interviewer_id, status, notes, created_at, updated_at) ' +
         "VALUES ($1,$2,$3,'draft',$4,NOW(),NOW()) " +
         'ON CONFLICT (participant_id, interviewer_id) DO UPDATE SET ' +
@@ -1487,19 +1516,19 @@ const API = {
         [uid(), participant_id, interviewer_id, notes || '']);
     } else {
       await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.interview_assessments SET notes = $3, updated_at = NOW() ' +
+        'UPDATE ' + DB_SCHEMA + '.wawancara_assessments SET notes = $3, updated_at = NOW() ' +
         'WHERE participant_id = $1 AND interviewer_id = $2',
         [participant_id, interviewer_id, notes !== undefined ? notes : (row.notes || '')]);
     }
     // Catatan koreksi nilai final (Superadmin) — nilai lama → nilai baru
     if (corrected && pairs.length) {
-      auditLog('assessment_correct', 'interview_scores', participant_id + '/' + interviewer_id,
+      auditLog('assessment_correct', 'wawancara_scores', participant_id + '/' + interviewer_id,
         { participant_id, interviewer_id,
           nilai_dikoreksi: pairs.map(([q, v]) => q + ': ' +
             (oldVals[q] !== undefined ? oldVals[q] : '-') + ' → ' + v),
           oleh: u.username });
     } else {
-      auditLog('assessment_save', 'interview_scores', participant_id + '/' + interviewer_id,
+      auditLog('assessment_save', 'wawancara_scores', participant_id + '/' + interviewer_id,
         { participant_id, interviewer_id, jumlah_nilai: pairs.length, oleh: u.username });
     }
     return await this._assessmentProgress(participant_id, interviewer_id);
@@ -1520,18 +1549,18 @@ const API = {
     const row = await this._getAssessmentRow(participant_id, interviewer_id);
     if (row) {
       await NeonDB.query(
-        'UPDATE ' + DB_SCHEMA + '.interview_assessments ' +
+        'UPDATE ' + DB_SCHEMA + '.wawancara_assessments ' +
         "SET status = 'final', finalized_at = NOW(), updated_at = NOW() " +
         'WHERE participant_id = $1 AND interviewer_id = $2',
         [participant_id, interviewer_id]);
     } else {
       await NeonDB.query(
-        'INSERT INTO ' + DB_SCHEMA + '.interview_assessments ' +
+        'INSERT INTO ' + DB_SCHEMA + '.wawancara_assessments ' +
         "(id, participant_id, interviewer_id, status, finalized_at, notes, created_at, updated_at) " +
         "VALUES ($1,$2,$3,'final',NOW(),'',NOW(),NOW())",
         [uid(), participant_id, interviewer_id]);
     }
-    auditLog('assessment_finalize', 'interview_assessments', participant_id + '/' + interviewer_id,
+    auditLog('assessment_finalize', 'wawancara_assessments', participant_id + '/' + interviewer_id,
       { participant_id, interviewer_id, total: progress.total, avg: progress.avg, oleh: u.username });
     return await this._assessmentProgress(participant_id, interviewer_id);
   },
@@ -1542,11 +1571,11 @@ const API = {
     const row = await this._getAssessmentRow(participant_id, interviewer_id);
     if (!row || row.status !== 'final') throw new Error('Penilaian ini tidak sedang berstatus final.');
     await NeonDB.query(
-      'UPDATE ' + DB_SCHEMA + '.interview_assessments ' +
+      'UPDATE ' + DB_SCHEMA + '.wawancara_assessments ' +
       "SET status = 'draft', finalized_at = NULL, updated_at = NOW() " +
       'WHERE participant_id = $1 AND interviewer_id = $2',
       [participant_id, interviewer_id]);
-    auditLog('assessment_reopen', 'interview_assessments', participant_id + '/' + interviewer_id,
+    auditLog('assessment_reopen', 'wawancara_assessments', participant_id + '/' + interviewer_id,
       { participant_id, interviewer_id, oleh: u.username });
     return true;
   },
@@ -1580,7 +1609,7 @@ const API = {
 
   /* RESULTS (LEGACY/HISTORIS) — dibaca hanya untuk data historis sebelum
      migrasi instrumen (Ekspor JSON). Penilaian aktif memakai tabel
-     interview_scores/interview_assessments — tidak ada penulisan baru. */
+     wawancara_scores/wawancara_assessments — tidak ada penulisan baru. */
   async listResults() {
     const u = requireActor();
     if (u.role === 'superadmin') {
@@ -1692,9 +1721,9 @@ const API = {
       'aua.created_at AS assigned_at, aua.updated_at AS assigned_updated, ' +
       'un.name AS unit_name, ' +
       'a.id AS assignment_row_id, a.scheduled_at, ' +
-      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.wawancara_scores s ' +
       'WHERE s.participant_id = us.id), 0) AS n_nilai_total, ' +
-      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_assessments x ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.wawancara_assessments x ' +
       "WHERE x.participant_id = us.id AND x.status = 'final'), 0) AS n_final " +
       'FROM ' + DB_SCHEMA + '.users us ' +
       'LEFT JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
@@ -1774,14 +1803,14 @@ const API = {
       'SELECT us.id, us.name, us.username, us.photo, us.email, us.phone, us.address, us.education, ' +
       'us.biodata_completed, aua.unit_id, un.name AS unit_name, ' +
       'a.id AS assignment_id, a.scheduled_at, ' +
-      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.interview_scores s ' +
+      'COALESCE((SELECT count(*)::int FROM ' + DB_SCHEMA + '.wawancara_scores s ' +
       'WHERE s.participant_id = us.id AND s.interviewer_id = $1), 0) AS n_dinilai, ' +
       'asm.status AS status_penilaian, asm.finalized_at ' +
       'FROM ' + DB_SCHEMA + '.users us ' +
       'JOIN ' + DB_SCHEMA + '.applicant_unit_assignments aua ON aua.applicant_id = us.id ' +
       'JOIN ' + DB_SCHEMA + '.units un ON un.id = aua.unit_id ' +
       'LEFT JOIN ' + DB_SCHEMA + '.assignments a ON a.participant_id = us.id ' +
-      'LEFT JOIN ' + DB_SCHEMA + '.interview_assessments asm ' +
+      'LEFT JOIN ' + DB_SCHEMA + '.wawancara_assessments asm ' +
       'ON asm.participant_id = us.id AND asm.interviewer_id = $1 ' +
       "WHERE us.role = 'peserta' AND aua.unit_id IN " +
       '(SELECT unit_id FROM ' + DB_SCHEMA + '.examiner_unit_assignments ' +
@@ -5627,12 +5656,12 @@ async function adminExport(c, title) {
   c.innerHTML = pageHead(title) +
     '<div class="card"><h2 class="card-title">Unduh Data Aplikasi</h2>' +
     '<p class="muted small">Fitur unduhan hanya tersedia untuk Superadmin. Penilaian aktif tersimpan pada tabel ' +
-    'interview_scores dan interview_assessments; data penilaian lama (pra-migrasi instrumen) tetap tersimpan pada ' +
+    'wawancara_scores dan wawancara_assessments; data penilaian lama (pra-migrasi instrumen) tetap tersimpan pada ' +
     'tabel results sebagai arsip historis.</p></div>' +
     '<div class="grid-export">' +
       '<div class="card export-card"><h2 class="card-title">' + icon('download', 16) + ' Backup JSON (lengkap)</h2>' +
-        '<p class="muted small">Seluruh tabel (users, questions, assignments, results historis, interview_scores, ' +
-        'interview_assessments) dalam satu berkas JSON.</p>' +
+        '<p class="muted small">Seluruh tabel (users, questions, assignments, results historis, wawancara_scores, ' +
+        'wawancara_assessments) dalam satu berkas JSON.</p>' +
         '<button type="button" class="btn btn-primary btn-sm" id="exp-json">Unduh testint-backup.json</button></div>' +
       '<div class="card export-card"><h2 class="card-title">' + icon('users', 16) + ' CSV Pengguna</h2>' +
         '<p class="muted small">Seluruh akun: nama, username, role, email, status biodata.</p>' +
@@ -5655,7 +5684,7 @@ async function adminExport(c, title) {
       questions: await API.listQuestions(),
       assignments: await API.listAssignments(),
       results_legacy: await API.listResults(),
-      interview_assessments: await API.listAssessmentSummaries(),
+      wawancara_assessments: await API.listAssessmentSummaries(),
     };
     downloadFile('testint-backup-' + stamp + '.json', JSON.stringify(data, null, 2), 'application/json');
     toast('Backup JSON diunduh.', 'success');

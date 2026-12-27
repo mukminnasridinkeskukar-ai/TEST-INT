@@ -183,11 +183,16 @@ Tombol **Upload Massal CSV** dan **Foto Massal (ZIP)** berdampingan dengan
 - **Hasil Wawancara** (peserta) — hanya penilaian final: nilai akhir, kategori, catatan.
 
 ### Database (perubahan)
-- Tabel baru `testint.interview_scores` (UNIQUE peserta×pewawancara×soal, CHECK 10..100) dan
-  `testint.interview_assessments` (status draft/final, catatan, waktu finalisasi).
-- Migrasi idempoten saat koneksi: master `questions` diganti menjadi tepat 25 soal v2 (iw-01..iw-25);
-  **tabel `results` (hasil lama) tidak disentuh** — tetap tersimpan sebagai arsip historis dan dapat
-  diekspor dari menu Ekspor Data.
+- Tabel baru `testint.wawancara_scores` (UNIQUE peserta×pewawancara×soal, CHECK 10..100) dan
+  `testint.wawancara_assessments` (status draft/final, catatan, waktu finalisasi).
+- **Dampingan dengan data warisan**: schema `testint` produksi juga memuat tabel platform lama
+  (`interview_scores` berbasis sesi + ribuan baris historis, `interview_sessions`,
+  `interviewer_panel`, `question_categories`, 55 soal warisan). Semua TIDAK disentuh; aplikasi v2
+  hidup pada tabel `wawancara_*` dan hanya membaca soal ber-id `iw-*`.
+- Migrasi idempoten saat koneksi: menyisipkan/menyelaraskan tepat 25 soal v2 (iw-01..iw-25)
+  **tanpa DELETE** (soal warisan dirujuk FK oleh data historis — menghapusnya akan ikut
+  menghapus skor warisan). DDL berjalan pernyataan-demi-pernyataan dengan isolasi kegagalan.
+- Tabel `results` (hasil lama) tidak disentuh — arsip historis, dapat diekspor dari menu Ekspor Data.
 
 ---
 

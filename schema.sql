@@ -262,7 +262,7 @@ CREATE INDEX IF NOT EXISTS ti_audit_time      ON testint.audit_log(created_at DE
 -- 10..100 yang dapat masuk. Nilai akhir = total / 25 (min 10, maks 100).
 -- ============================================================================
 
-CREATE TABLE IF NOT EXISTS testint.interview_scores (
+CREATE TABLE IF NOT EXISTS testint.wawancara_scores (
   id             TEXT PRIMARY KEY,
   participant_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
   interviewer_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS testint.interview_scores (
   UNIQUE (participant_id, interviewer_id, question_id)
 );
 
-CREATE TABLE IF NOT EXISTS testint.interview_assessments (
+CREATE TABLE IF NOT EXISTS testint.wawancara_assessments (
   id             TEXT PRIMARY KEY,
   participant_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
   interviewer_id TEXT NOT NULL REFERENCES testint.users(id) ON DELETE CASCADE,
@@ -285,13 +285,19 @@ CREATE TABLE IF NOT EXISTS testint.interview_assessments (
   UNIQUE (participant_id, interviewer_id)
 );
 
-CREATE INDEX IF NOT EXISTS ti_iscore_pq   ON testint.interview_scores(participant_id, interviewer_id);
-CREATE INDEX IF NOT EXISTS ti_iscore_q    ON testint.interview_scores(question_id);
-CREATE INDEX IF NOT EXISTS ti_iasmt_pq    ON testint.interview_assessments(participant_id, interviewer_id);
+CREATE INDEX IF NOT EXISTS ti_wscore_pi   ON testint.wawancara_scores(participant_id, interviewer_id);
+CREATE INDEX IF NOT EXISTS ti_wscore_q    ON testint.wawancara_scores(question_id);
+CREATE INDEX IF NOT EXISTS ti_wasmt_pi    ON testint.wawancara_assessments(participant_id, interviewer_id);
 
--- CATATAN MIGRASI:
--- - Tabel questions kini memuat TEPAT 25 pertanyaan instrumen v2 (iw-01..iw-25);
---   aplikasi menjalankan migrasi idempoten saat koneksi (hapus soal lama
---   q-1..q-10, sisipkan 25 soal baru bila versi belum lengkap).
--- - Tabel results TIDAK dihapus/diubah: isinya adalah arsip hasil penilaian
---   lama (pra-migrasi) berdasarkan id soal lama pada JSONB scores.
+-- CATATAN MIGRASI (revisi pasca-audit produksi):
+-- - Aplikasi hanya membaca soal instrumen v2 (id iw-01..iw-25) dari tabel
+--   questions. Soal warisan platform lama TIDAK dihapus (dirujuk FK oleh data
+--   historis); migrasi hanya menambah/menyelaraskan 25 soal v2 (upsert).
+-- - Nama tabel penilaian SENGAJA wawancara_* (bukan interview_*) karena
+--   schema testint pada produksi sudah memuat tabel warisan platform lama
+--   (interview_scores berbasis session_id dengan ribuan baris historis,
+--   interview_sessions, interviewer_panel, question_categories) yang harus
+--   tetap utuh dan tidak tersentuh.
+-- - DDL dijalankan pernyataan-demi-pernyataan dengan isolasi kegagalan agar
+--   satu pernyataan yang tidak relevan tidak mematikan koneksi aplikasi.
+-- - Tabel results (hasil lama) juga tidak diubah — arsip historis.
